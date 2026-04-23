@@ -49,6 +49,8 @@ impl ColourChoice {
 pub enum Command {
     /// Validate a ONEcode file and check header counts.
     Check(cmd::check::CheckArgs),
+    /// Convert between sequence file formats.
+    Convert(cmd::convert::ConvertArgs),
     /// Convert between ASCII and binary ONEcode formats.
     View(cmd::view::ViewArgs),
 }

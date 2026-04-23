@@ -98,7 +98,7 @@ pub struct OneCodeWriter<W: Write + Seek> {
 }
 
 impl<W: Write + Seek> OneCodeWriter<W> {
-    pub fn new(writer: W, binary: bool, provenance: Option<Provenance>) -> Result<Self> {
+    pub fn new(writer: W, binary: bool, _provenance: Option<Provenance>) -> Result<Self> {
         let schema = seq_schema();
         let entry = schema
             .entries
@@ -106,36 +106,45 @@ impl<W: Write + Seek> OneCodeWriter<W> {
             .expect("built-in seq schema must have an entry");
 
         // TODO: OneWriter::new() writes the prolog eagerly, so provenance
-        // added afterwards won't appear.  For now, provenance is only
-        // supported via from_reader_with_provenance.  Once deferred prolog
-        // writing lands in onelib, we can use add_provenance() here.
-        let _ = provenance;
+        // added afterwards won't appear.  Once deferred prolog writing
+        // lands in onelib, we can use add_provenance() here.
 
         let inner = OneWriter::new(writer, entry, None, binary)?;
         Ok(Self {
             inner: Some(inner),
         })
     }
-}
 
-impl<W: Write + Seek> SeqWriter for OneCodeWriter<W> {
-    fn write_record(&mut self, record: &SeqRecord) -> Result<()> {
+    /// Write a record to the ONEcode output.
+    pub fn write_seq_record(&mut self, record: &SeqRecord) -> Result<()> {
         let writer = self.inner.as_mut().expect("writer already closed");
 
-        // Write the S (sequence) line.
         writer.write_line(b'S', Some(&record.sequence))?;
 
-        // Write the I (identifier) line if non-empty.
         if !record.id.is_empty() {
             writer.write_line(b'I', Some(record.id.as_bytes()))?;
         }
 
-        // Write the Q (quality) line if present.
         if let Some(quality) = &record.quality {
             writer.write_line(b'Q', Some(quality))?;
         }
 
         Ok(())
+    }
+
+    /// Close the writer and return the underlying output.
+    pub fn close(mut self) -> Result<W> {
+        if let Some(writer) = self.inner.take() {
+            Ok(writer.close()?)
+        } else {
+            panic!("writer already closed");
+        }
+    }
+}
+
+impl<W: Write + Seek> SeqWriter for OneCodeWriter<W> {
+    fn write_record(&mut self, record: &SeqRecord) -> Result<()> {
+        self.write_seq_record(record)
     }
 
     fn finish(&mut self) -> Result<()> {
