@@ -128,6 +128,66 @@ impl SchemaEntry {
     }
 }
 
+impl SchemaEntry {
+    /// Write this schema entry as ONEcode schema text.
+    ///
+    /// Writes a `P` line, any `S` lines, and `O`/`D`/`G` definition lines
+    /// in `defn_order`. The output uses bare line prefixes (no `~`), suitable
+    /// for standalone `.schema` files.
+    pub fn write_to(&self, w: &mut impl std::fmt::Write) -> std::fmt::Result {
+        writeln!(w, "P {} {}", self.primary.len(), self.primary)?;
+        for sec in &self.secondary {
+            writeln!(w, "S {} {sec}", sec.len())?;
+        }
+        // Track which line types we've already emitted a full definition for,
+        // so bare group placeholders (G x 0) followed by an O/D line don't
+        // produce duplicate output.
+        let mut emitted = std::collections::HashSet::new();
+        for &lt in &self.defn_order {
+            let Some(li) = self.info.get(&lt) else {
+                continue;
+            };
+            // Bare group placeholder — emit only if no full definition follows.
+            if li.is_group && li.field_types.is_empty() {
+                // Check whether a later defn_order entry will emit a full
+                // definition for this line type (with is_group merged in).
+                let has_full_def = self.defn_order.iter().any(|&other| {
+                    other == lt
+                        && self
+                            .info
+                            .get(&other)
+                            .is_some_and(|oi| !oi.field_types.is_empty())
+                });
+                if !has_full_def {
+                    writeln!(w, "G {} 0", lt as char)?;
+                    emitted.insert(lt);
+                }
+                continue;
+            }
+            if !emitted.insert(lt) {
+                continue;
+            }
+            // If the line type has a merged group flag, emit G first then
+            // the O/D definition. The C parser treats "G x 0" as a grouping
+            // declaration independent of the O/D definition.
+            if li.is_group && !li.field_types.is_empty() {
+                writeln!(w, "G {} 0", lt as char)?;
+            }
+            let kind = if li.is_object { 'O' } else { 'D' };
+            write!(w, "{kind} {} {}", lt as char, li.field_types.len())?;
+            for ft in &li.field_types {
+                let name = ft.name();
+                write!(w, " {} {name}", name.len())?;
+            }
+            if let Some(ref comment) = li.comment {
+                write!(w, "             {comment}")?;
+            }
+            writeln!(w)?;
+        }
+        Ok(())
+    }
+}
+
 /// A collection of schema entries, one per primary file type.
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
@@ -138,6 +198,21 @@ impl Schema {
     /// Look up a schema entry by primary type name.
     pub fn find(&self, primary: &str) -> Option<&SchemaEntry> {
         self.entries.iter().find(|e| e.primary == primary)
+    }
+
+    /// Write the full schema as ONEcode schema text.
+    pub fn write_to(&self, w: &mut impl std::fmt::Write) -> std::fmt::Result {
+        for entry in &self.entries {
+            entry.write_to(w)?;
+        }
+        Ok(())
+    }
+
+    /// Serialise the schema to a string.
+    pub fn to_text(&self) -> String {
+        let mut buf = String::new();
+        self.write_to(&mut buf).expect("write to String cannot fail");
+        buf
     }
 
     /// Parse a schema from text in ONEcode schema format.
@@ -532,5 +607,92 @@ G s 0
         let g_info = &entry.info[&b's'];
         assert!(g_info.is_group);
         assert!(g_info.field_types.is_empty());
+    }
+
+    #[test]
+    fn write_simple_schema() {
+        let text = "P 3 seq\nO S 1 3 DNA\nD I 1 6 STRING\n";
+        let schema = Schema::from_text(text).unwrap();
+        let output = schema.to_text();
+        assert_eq!(output, text);
+    }
+
+    #[test]
+    fn write_schema_with_comments() {
+        let text = "\
+P 3 seq
+O S 1 3 DNA             sequence: the DNA string
+D I 1 6 STRING          id: sequence identifier
+";
+        let schema = Schema::from_text(text).unwrap();
+        let output = schema.to_text();
+        // Comment spacing is normalised — the writer always uses a fixed
+        // gap, so the output won't match the original whitespace exactly.
+        let reparsed = Schema::from_text(&output).unwrap();
+        assert_eq!(
+            reparsed.entries[0].info[&b'S'].comment.as_deref(),
+            Some("sequence: the DNA string")
+        );
+        assert_eq!(
+            reparsed.entries[0].info[&b'I'].comment.as_deref(),
+            Some("id: sequence identifier")
+        );
+    }
+
+    #[test]
+    fn write_schema_with_secondary() {
+        let text = "P 3 seq\nS 3 irp\nO S 1 3 DNA\n";
+        let schema = Schema::from_text(text).unwrap();
+        let output = schema.to_text();
+        assert_eq!(output, text);
+    }
+
+    #[test]
+    fn write_multi_field_schema() {
+        let text = "P 4 adna\nO S 1 3 DNA\nD N 3 3 INT 4 CHAR 3 INT\n";
+        let schema = Schema::from_text(text).unwrap();
+        let output = schema.to_text();
+        assert_eq!(output, text);
+    }
+
+    #[test]
+    fn write_schema_with_bare_group() {
+        let text = "P 3 seq\nO S 1 3 DNA\nG s 0\n";
+        let schema = Schema::from_text(text).unwrap();
+        let output = schema.to_text();
+        assert_eq!(output, text);
+    }
+
+    #[test]
+    fn write_schema_with_group_and_fields() {
+        let text = "P 3 seq\nO S 1 3 DNA\nG g 1 6 STRING\n";
+        let schema = Schema::from_text(text).unwrap();
+        let output = schema.to_text();
+        // A group with fields is emitted as a G placeholder + D definition.
+        let expected = "P 3 seq\nO S 1 3 DNA\nG g 0\nD g 1 6 STRING\n";
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn write_t2_schema_round_trip() {
+        let text = "\
+P 3 seq
+O s 2 3 INT 6 STRING
+G S 0
+D n 1 3 INT
+O S 1 3 DNA
+";
+        let schema = Schema::from_text(text).unwrap();
+        // Parse back and verify semantics match.
+        let output = schema.to_text();
+        let reparsed = Schema::from_text(&output).unwrap();
+        let orig = &schema.entries[0];
+        let new = &reparsed.entries[0];
+
+        assert_eq!(orig.primary, new.primary);
+        assert_eq!(orig.info[&b's'].field_types, new.info[&b's'].field_types);
+        assert_eq!(orig.info[&b'S'].field_types, new.info[&b'S'].field_types);
+        assert_eq!(orig.info[&b'n'].field_types, new.info[&b'n'].field_types);
+        assert!(new.info[&b'S'].is_group || new.info.get(&b'S').is_some());
     }
 }

@@ -1384,11 +1384,40 @@ fn parse_tilde_definition(
     })
 }
 
+/// Check that the file's embedded schema is compatible with an external schema.
+///
+/// Every line type defined in the file must also exist in the external schema
+/// with the same field types in the same order. The external schema may define
+/// additional line types that the file does not use — that is fine.
 fn validate_schema(
-    _file_schema: &SchemaEntry,
-    _ext_schema: &SchemaEntry,
+    file_schema: &SchemaEntry,
+    ext_schema: &SchemaEntry,
     _file_type: Option<&str>,
 ) -> Result<()> {
+    for (&lt, file_li) in &file_schema.info {
+        let Some(ext_li) = ext_schema.info.get(&lt) else {
+            return Err(OneError::Schema(format!(
+                "file defines line type '{}' not present in external schema",
+                lt as char,
+            )));
+        };
+        if file_li.field_types != ext_li.field_types {
+            return Err(OneError::Schema(format!(
+                "field type mismatch for line type '{}': file has {:?}, schema has {:?}",
+                lt as char,
+                file_li.field_types,
+                ext_li.field_types,
+            )));
+        }
+        if file_li.is_object != ext_li.is_object {
+            return Err(OneError::Schema(format!(
+                "line type '{}' is {} in file but {} in schema",
+                lt as char,
+                if file_li.is_object { "object" } else { "data" },
+                if ext_li.is_object { "object" } else { "data" },
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1613,6 +1642,51 @@ mod tests {
         }
         assert_eq!(s_count, 10);
         assert_eq!(i_count, 10);
+    }
+
+    // --- schema validation tests ---
+
+    #[test]
+    fn validate_matching_schema_succeeds() {
+        let schema = Schema::from_text("P 3 seq\nO S 1 3 DNA\nD I 1 6 STRING\n").unwrap();
+        let path = format!("{}/tests/data/small.seq", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(&path).unwrap();
+        let reader = OneReader::open(Cursor::new(data), Some(&schema), None);
+        assert!(reader.is_ok());
+    }
+
+    #[test]
+    fn validate_mismatched_field_type_fails() {
+        // External schema says I has INT, but file has STRING.
+        let schema = Schema::from_text("P 3 seq\nO S 1 3 DNA\nD I 1 3 INT\n").unwrap();
+        let path = format!("{}/tests/data/small.seq", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(&path).unwrap();
+        let err = OneReader::open(Cursor::new(data), Some(&schema), None).err().unwrap();
+        let msg = format!("{err}");
+        assert!(msg.contains("field type mismatch"), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_missing_line_type_fails() {
+        // External schema has S but not I — file defines I.
+        let schema = Schema::from_text("P 3 seq\nO S 1 3 DNA\n").unwrap();
+        let path = format!("{}/tests/data/small.seq", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(&path).unwrap();
+        let err = OneReader::open(Cursor::new(data), Some(&schema), None).err().unwrap();
+        let msg = format!("{err}");
+        assert!(msg.contains("not present in external schema"), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_extra_ext_line_type_ok() {
+        // External schema has S, I, and an extra Q — that's fine.
+        let schema =
+            Schema::from_text("P 3 seq\nO S 1 3 DNA\nD I 1 6 STRING\nD Q 1 6 STRING\n")
+                .unwrap();
+        let path = format!("{}/tests/data/small.seq", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(&path).unwrap();
+        let reader = OneReader::open(Cursor::new(data), Some(&schema), None);
+        assert!(reader.is_ok());
     }
 
     #[test]
