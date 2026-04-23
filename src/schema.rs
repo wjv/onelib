@@ -693,6 +693,6 @@ O S 1 3 DNA
         assert_eq!(orig.info[&b's'].field_types, new.info[&b's'].field_types);
         assert_eq!(orig.info[&b'S'].field_types, new.info[&b'S'].field_types);
         assert_eq!(orig.info[&b'n'].field_types, new.info[&b'n'].field_types);
-        assert!(new.info[&b'S'].is_group || new.info.get(&b'S').is_some());
+        assert!(new.info.contains_key(&b'S'));
     }
 }

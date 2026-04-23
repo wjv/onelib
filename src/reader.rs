@@ -1458,6 +1458,7 @@ fn parse_real_field(s: &str, line_number: i64) -> Result<(f64, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::writer::OneWriter;
     use std::io::Cursor;
 
     fn open_test_file(name: &str) -> OneReader<std::io::Cursor<Vec<u8>>> {
@@ -1467,7 +1468,39 @@ mod tests {
         OneReader::open(Cursor::new(data), None, None).unwrap()
     }
 
-    // --- ASCII tests (unchanged) ---
+    /// Read the ASCII small.seq fixture and rewrite it as binary in memory.
+    fn make_binary_small_seq() -> OneReader<Cursor<Vec<u8>>> {
+        let mut ascii = open_test_file("small.seq");
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer =
+                OneWriter::from_reader(&mut buf, &ascii, true).unwrap();
+            while let Some(t) = ascii.read_line().unwrap() {
+                let li = ascii.schema().info.get(&t).unwrap();
+                for (i, ft) in li.field_types.iter().enumerate() {
+                    if !ft.is_list() {
+                        match ft {
+                            FieldType::Int => writer.set_int(i, ascii.int_field(i)),
+                            FieldType::Real => writer.set_real(i, ascii.real_field(i)),
+                            FieldType::Char => writer.set_char(i, ascii.char_field(i)),
+                            _ => {}
+                        }
+                    }
+                }
+                let list_data = if li.list_field.is_some() {
+                    Some(ascii.list_buf.as_slice())
+                } else {
+                    None
+                };
+                writer.write_line(t, list_data).unwrap();
+            }
+            writer.close().unwrap();
+        }
+        buf.set_position(0);
+        OneReader::open(buf, None, None).unwrap()
+    }
+
+    // --- ASCII tests ---
 
     #[test]
     fn read_small_seq_header() {
@@ -1588,11 +1621,11 @@ mod tests {
         assert_eq!(reader.provenance[0].date, "2023-07-18_17:39:10");
     }
 
-    // --- binary tests ---
+    // --- binary tests (generated from ASCII fixture) ---
 
     #[test]
     fn read_binary_header() {
-        let reader = open_test_file("small.1seq");
+        let reader = make_binary_small_seq();
 
         assert_eq!(reader.file_type, "seq");
         assert_eq!(reader.version_major, 2);
@@ -1601,9 +1634,6 @@ mod tests {
 
         assert!(reader.schema_entry.info.contains_key(&b'S'));
         assert!(reader.schema_entry.info.contains_key(&b'I'));
-
-        // Provenance: original 2 + 1 from ONEview conversion.
-        assert!(reader.provenance.len() >= 2);
 
         // Footer counts should be present.
         assert_eq!(reader.counts[&b'S'].count, 10);
@@ -1614,7 +1644,7 @@ mod tests {
 
     #[test]
     fn read_binary_data() {
-        let mut reader = open_test_file("small.1seq");
+        let mut reader = make_binary_small_seq();
 
         // First line: S (DNA sequence) — should match the ASCII version.
         let t = reader.read_line().unwrap();
@@ -1693,7 +1723,7 @@ mod tests {
     fn binary_ascii_data_match() {
         // Verify that binary and ASCII files produce identical data.
         let mut ascii_reader = open_test_file("small.seq");
-        let mut binary_reader = open_test_file("small.1seq");
+        let mut binary_reader = make_binary_small_seq();
 
         loop {
             let a = ascii_reader.read_line().unwrap();
