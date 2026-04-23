@@ -19,7 +19,7 @@ fn main() {
     }
 
     let result = match &cli.command {
-        Command::Stat(args) => cmd::stat::run(args, use_colour),
+        Command::Check(args) => cmd::check::run(args, use_colour),
         Command::View(args) => cmd::view::run(args, use_colour),
     };
 

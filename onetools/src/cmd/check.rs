@@ -10,9 +10,9 @@ use onelib::reader::OneReader;
 use onelib::schema::Schema;
 use onelib::types::LineCounts;
 
-/// Validate a ONEcode file and print summary statistics.
+/// Validate a ONEcode file and check header counts.
 #[derive(Debug, Args)]
-pub struct StatArgs {
+pub struct CheckArgs {
     /// Input file(s) to validate.
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
@@ -26,7 +26,7 @@ pub struct StatArgs {
     pub usage: bool,
 }
 
-pub fn run(args: &StatArgs, use_colour: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(args: &CheckArgs, use_colour: bool) -> Result<(), Box<dyn std::error::Error>> {
     let schema = match &args.schema {
         Some(path) => {
             let text = std::fs::read_to_string(path)?;

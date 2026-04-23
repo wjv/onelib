@@ -47,8 +47,8 @@ impl ColourChoice {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Validate a ONEcode file and print summary statistics.
-    Stat(cmd::stat::StatArgs),
+    /// Validate a ONEcode file and check header counts.
+    Check(cmd::check::CheckArgs),
     /// Convert between ASCII and binary ONEcode formats.
     View(cmd::view::ViewArgs),
 }

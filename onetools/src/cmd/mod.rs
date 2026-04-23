@@ -1,2 +1,2 @@
-pub mod stat;
+pub mod check;
 pub mod view;
