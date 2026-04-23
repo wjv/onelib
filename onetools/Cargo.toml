@@ -1,6 +1,6 @@
 [package]
 name = "onetools"
-version = "0.1.0-pre.0"
+version = "0.1.0-pre.1"
 edition = "2024"
 description = "CLI tools for the ONEcode file format"
 license = "BSD-3-Clause"
