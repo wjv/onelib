@@ -11,9 +11,9 @@ use std::io::{Cursor, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use onecode::reader::OneReader;
-use onecode::schema::Schema;
-use onecode::writer::OneWriter;
+use onelib::reader::OneReader;
+use onelib::schema::Schema;
+use onelib::writer::OneWriter;
 
 // --- tool discovery ---
 
@@ -38,7 +38,7 @@ fn require_oneview() -> PathBuf {
 
 // --- helpers ---
 
-fn seq_schema() -> onecode::schema::SchemaEntry {
+fn seq_schema() -> onelib::schema::SchemaEntry {
     Schema::from_text("P 3 seq\nO S 1 3 DNA\nD I 1 6 STRING\n")
         .unwrap()
         .entries
@@ -47,7 +47,7 @@ fn seq_schema() -> onecode::schema::SchemaEntry {
 
 fn write_test_seq<W: std::io::Write + Seek>(
     w: &mut OneWriter<W>,
-) -> onecode::error::Result<()> {
+) -> onelib::error::Result<()> {
     w.write_dna_line(b'S', "acgtacgtaacc")?;
     w.write_string_line(b'I', "seq1")?;
     w.write_dna_line(b'S', "tgcatgca")?;
@@ -319,14 +319,14 @@ fn c_fixture_binary_ascii_match() {
                 for (fi, ft) in li.field_types.iter().enumerate() {
                     if !ft.is_list() {
                         match ft {
-                            onecode::types::FieldType::Int => {
+                            onelib::types::FieldType::Int => {
                                 assert_eq!(
                                     a.int_field(fi),
                                     b.int_field(fi),
                                     "int field mismatch"
                                 );
                             }
-                            onecode::types::FieldType::Char => {
+                            onelib::types::FieldType::Char => {
                                 assert_eq!(
                                     a.char_field(fi),
                                     b.char_field(fi),
