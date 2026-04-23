@@ -43,7 +43,10 @@ pub struct OneReader<R: Read + Seek> {
 
     // Schema and per-line-type state.
     schema_entry: SchemaEntry,
-    counts: HashMap<u8, LineCounts>,
+    /// Header-declared counts (from #/@/+ lines), frozen after open().
+    given_counts: HashMap<u8, LineCounts>,
+    /// Accumulated counts, updated as lines are read.
+    accum_counts: HashMap<u8, LineCounts>,
 
     // Binary format state.
     is_binary: bool,
@@ -318,7 +321,8 @@ impl<R: Read + Seek> OneReader<R> {
             version_major: major,
             version_minor: minor,
             schema_entry,
-            counts,
+            given_counts: counts,
+            accum_counts: HashMap::new(),
             is_binary,
             is_big_endian,
             binary_type_unpack,
@@ -884,7 +888,7 @@ impl<R: Read + Seek> OneReader<R> {
     // --- shared helpers ---
 
     fn update_counts(&mut self, t: u8, list_field: Option<usize>) {
-        let accum = self.counts.entry(t).or_default();
+        let accum = self.accum_counts.entry(t).or_default();
         accum.count += 1;
         if let Some(list_idx) = list_field {
             let len = match &self.fields[list_idx] {
@@ -1006,7 +1010,12 @@ impl<R: Read + Seek> OneReader<R> {
 
     /// Header-declared counts for a line type, if present.
     pub fn given_counts(&self, line_type: u8) -> Option<&LineCounts> {
-        self.counts.get(&line_type)
+        self.given_counts.get(&line_type)
+    }
+
+    /// Accumulated counts for a line type (updated as lines are read).
+    pub fn accum_counts(&self, line_type: u8) -> Option<&LineCounts> {
+        self.accum_counts.get(&line_type)
     }
 
     /// Header comment lines.
@@ -1522,10 +1531,10 @@ mod tests {
         assert_eq!(reader.provenance[0].version, "1.0");
         assert_eq!(reader.provenance[1].program, "ONEview");
 
-        assert_eq!(reader.counts[&b'S'].count, 10);
-        assert_eq!(reader.counts[&b'S'].max, 72);
-        assert_eq!(reader.counts[&b'S'].total, 577);
-        assert_eq!(reader.counts[&b'I'].count, 10);
+        assert_eq!(reader.given_counts(b'S').unwrap().count, 10);
+        assert_eq!(reader.given_counts(b'S').unwrap().max, 72);
+        assert_eq!(reader.given_counts(b'S').unwrap().total, 577);
+        assert_eq!(reader.given_counts(b'I').unwrap().count, 10);
     }
 
     #[test]
@@ -1636,10 +1645,10 @@ mod tests {
         assert!(reader.schema_entry.info.contains_key(&b'I'));
 
         // Footer counts should be present.
-        assert_eq!(reader.counts[&b'S'].count, 10);
-        assert_eq!(reader.counts[&b'S'].max, 72);
-        assert_eq!(reader.counts[&b'S'].total, 577);
-        assert_eq!(reader.counts[&b'I'].count, 10);
+        assert_eq!(reader.given_counts(b'S').unwrap().count, 10);
+        assert_eq!(reader.given_counts(b'S').unwrap().max, 72);
+        assert_eq!(reader.given_counts(b'S').unwrap().total, 577);
+        assert_eq!(reader.given_counts(b'I').unwrap().count, 10);
     }
 
     #[test]
