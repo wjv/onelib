@@ -28,11 +28,11 @@ pub struct CheckArgs {
     pub usage: bool,
 }
 
-pub fn run(args: &CheckArgs, use_colour: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(args: &CheckArgs, use_colour: bool) -> crate::error::Result<()> {
     let schema = match &args.schema {
         Some(path) => {
             let text = std::fs::read_to_string(path)?;
-            Some(Schema::from_text(&text).map_err(|e| format!("{path:?}: {e}"))?)
+            Some(Schema::from_text(&text).map_err(crate::error::OnetoolsError::Format)?)
         }
         None => None,
     };
@@ -56,7 +56,7 @@ fn stat_file(
     schema: Option<&Schema>,
     usage_mode: bool,
     use_colour: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> crate::error::Result<()> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut one = OneReader::open(reader, schema, None)?;
@@ -209,7 +209,7 @@ fn stat_file(
 fn print_usage<R: std::io::Read + std::io::Seek>(
     one: &mut OneReader<R>,
     path: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> crate::error::Result<()> {
     // We can't easily track byte offsets from outside the reader without
     // modifying it, so for now just count lines per type.
     let mut counts: HashMap<u8, i64> = HashMap::new();

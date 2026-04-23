@@ -39,11 +39,11 @@ pub struct ViewArgs {
     pub schema: Option<PathBuf>,
 }
 
-pub fn run(args: &ViewArgs, _use_colour: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(args: &ViewArgs, _use_colour: bool) -> Result<(), crate::error::OnetoolsError> {
     let ext_schema = match &args.schema {
         Some(path) => {
             let text = std::fs::read_to_string(path)?;
-            Some(Schema::from_text(&text).map_err(|e| format!("{path:?}: {e}"))?)
+            Some(Schema::from_text(&text).map_err(crate::error::OnetoolsError::Format)?)
         }
         None => None,
     };
@@ -58,7 +58,10 @@ pub fn run(args: &ViewArgs, _use_colour: bool) -> Result<(), Box<dyn std::error:
         let mut buf = String::new();
         schema
             .write_to(&mut buf)
-            .map_err(|e| format!("failed to write schema: {e}"))?;
+
+            .map_err(|e| crate::error::OnetoolsError::Format(
+                format!("failed to write schema: {e}"),
+            ))?;
         write_bytes(&args.output, buf.as_bytes())?;
         return Ok(());
     }
@@ -97,7 +100,7 @@ fn convert<R, W>(
     is_binary: bool,
     header_only: bool,
     prov: Provenance,
-) -> Result<W, Box<dyn std::error::Error>>
+) -> Result<W, crate::error::OnetoolsError>
 where
     R: std::io::Read + Seek,
     W: Write + Seek,
@@ -135,7 +138,7 @@ where
 fn write_bytes(
     output: &Option<PathBuf>,
     data: &[u8],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), crate::error::OnetoolsError> {
     if let Some(path) = output {
         std::fs::write(path, data)?;
     } else {

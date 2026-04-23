@@ -1,8 +1,10 @@
 mod cli;
 mod colour;
 mod cmd;
+mod error;
 mod logging;
 mod provenance;
+mod seqio;
 
 use clap::Parser;
 use tracing::error;

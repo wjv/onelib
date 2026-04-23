@@ -1,6 +1,6 @@
 [package]
 name = "onetools"
-version = "0.2.0-pre.2"
+version = "0.2.0-pre.3"
 edition = "2024"
 description = "CLI tools for the ONEcode file format"
 license = "BSD-3-Clause"
@@ -10,7 +10,10 @@ authors = ["Johann Visagie <johann@visagie.za.net>"]
 
 [dependencies]
 onelib = { path = "../onelib" }
+bstr = "1"
 clap = { version = "4.5", features = ["derive"] }
+flate2 = "1"
+noodles = { version = "0.109", features = ["bam", "bgzf", "fasta", "fastq"] }
 thiserror = "2.0"
 time = "0.3"
 tracing = "0.1"
