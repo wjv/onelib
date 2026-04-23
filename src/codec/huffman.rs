@@ -102,10 +102,11 @@ impl HuffmanCodec {
 
     /// Encode a byte buffer. Returns the number of bits written.
     ///
-    /// A 2-bit endianness prefix (`00` for LE, `01` for BE) is written
-    /// before the Huffman codes, matching the C reference. This ensures
-    /// the first byte can never be `0xFF`, which is reserved as the
-    /// uncompressed-fallback marker.
+    /// Uses 64-bit word packing compatible with the C reference
+    /// implementation (`vcEncode` in `ONElib.c`). A 2-bit endianness
+    /// prefix (`00` for LE, `01` for BE) is written before the Huffman
+    /// codes, ensuring the first byte can never be `0xFF` (reserved as
+    /// the uncompressed-fallback marker).
     pub fn encode(&self, input: &[u8], output: &mut [u8]) -> usize {
         let ibits = input.len() * 8;
 
@@ -126,62 +127,159 @@ impl HuffmanCodec {
             }
         }
 
-        // Write compressed bits MSB-first.
-        let mut w = BitWriter::new(output);
-
-        // 2-bit endianness prefix: 00 = little-endian, 01 = big-endian.
-        let prefix: u16 = if self.is_big_endian { 0b01 } else { 0b00 };
-        w.write(2, prefix);
+        // 64-bit word packing, MSB-first within each word.
+        output[..tbits.div_ceil(8)].fill(0);
+        let mut ocode: u64 = if self.is_big_endian {
+            0x4000000000000000
+        } else {
+            0
+        };
+        let mut rem: i32 = 62;
+        let mut word_pos: usize = 0;
 
         for &x in input {
             let n = self.code_lens[x as usize];
             if n == 0 {
-                w.write(self.esc_len as u8, self.code_bits[self.esc_code as usize]);
-                w.write(8, x as u16);
+                let c = self.code_bits[self.esc_code as usize] as u64;
+                ocode_push(
+                    &mut ocode, &mut rem, output, &mut word_pos,
+                    self.esc_len, c,
+                );
+                ocode_push(
+                    &mut ocode, &mut rem, output, &mut word_pos,
+                    8, x as u64,
+                );
             } else {
-                w.write(n, self.code_bits[x as usize]);
+                let c = self.code_bits[x as usize] as u64;
+                ocode_push(
+                    &mut ocode, &mut rem, output, &mut word_pos,
+                    n as i32, c,
+                );
             }
+        }
+
+        // Write partial last word.
+        let ocode_bytes = ocode.to_ne_bytes();
+        if self.is_big_endian {
+            let n = ((71 - rem) >> 3) as usize;
+            output[word_pos..word_pos + n]
+                .copy_from_slice(&ocode_bytes[..n]);
+        } else {
+            let start = (7 - ((63 - rem) >> 3)) as usize;
+            for k in (start..=7).rev() {
+                output[word_pos] = ocode_bytes[k];
+                word_pos += 1;
+            }
+        }
+
+        // On LE with >= 64 bits, swap bytes 0 and 7 so the endianness
+        // prefix lands in byte 0.
+        if tbits >= 64 && !self.is_big_endian {
+            output.swap(0, 7);
         }
 
         tbits
     }
 
     /// Decode a compressed byte buffer. Returns bytes written to `output`.
+    ///
+    /// Handles the 64-bit word packing produced by both the C reference
+    /// and our own encoder, including cross-endian decoding.
     pub fn decode(&self, n_bits: usize, input: &[u8], output: &mut [u8]) -> usize {
         let max_out = output.len();
         if input.is_empty() || n_bits == 0 {
             return 0;
         }
 
-        // The uncompressed marker (0xFF) can never appear as the first
-        // byte of genuinely compressed data because the 2-bit endianness
-        // prefix forces the top two bits to be 00 (LE) or 01 (BE).
         if input[0] == UNCOMPRESSED_MARKER {
             let raw_len = (n_bits / 8) - 1;
             output[..raw_len].copy_from_slice(&input[1..1 + raw_len]);
             return raw_len;
         }
 
-        let mut r = BitReader::new(input, n_bits);
+        // Make a mutable copy for endianness normalisation.
+        let n_bytes = n_bits.div_ceil(8);
+        let mut buf = vec![0u8; n_bytes.max(8)];
+        buf[..n_bytes].copy_from_slice(&input[..n_bytes]);
 
-        // Skip the 2-bit endianness prefix.
-        r.skip(2);
+        // Check stored endianness and normalise to native byte order.
+        let in_big = buf[0] & 0x40 != 0;
+        if !in_big && n_bits >= 64 {
+            buf.swap(0, 7);
+        }
+        if in_big != self.is_big_endian {
+            for chunk in buf.chunks_exact_mut(8) {
+                chunk.reverse();
+            }
+        }
+
+        // Load first word into icode.
+        let mut icode: u64;
+        let mut word_pos: usize;
+        if n_bits < 64 {
+            // Short data: load byte-by-byte, MSB-first.
+            icode = 0;
+            for (k, &b) in buf.iter().enumerate() {
+                if k * 8 >= n_bits {
+                    break;
+                }
+                icode |= (b as u64) << (56 - k * 8);
+            }
+            word_pos = n_bytes;
+        } else {
+            icode = u64::from_ne_bytes(buf[..8].try_into().unwrap());
+            word_pos = 8;
+        }
+
+        // Skip 2-bit prefix.
+        icode <<= 2;
+        let mut ilen = n_bits as i64 - 2;
+        let mut rem: i64 = ilen.min(62);
+        let mut ncode: u64 = 0;
+        let mut nem: i64 = 0;
+
+        // Preload next word if available.
+        if ilen > 62 {
+            if ilen - 62 < 64 {
+                // Partial last word: load byte-by-byte.
+                nem = ilen - 62;
+                ncode = 0;
+                for k in 0..(nem as usize).div_ceil(8) {
+                    if word_pos + k < buf.len() {
+                        ncode |= (buf[word_pos + k] as u64) << (56 - k * 8);
+                    }
+                }
+            } else if word_pos + 8 <= buf.len() {
+                ncode =
+                    u64::from_ne_bytes(buf[word_pos..word_pos + 8].try_into().unwrap());
+                word_pos += 8;
+                nem = 64;
+            }
+        }
 
         let mut out_idx: usize = 0;
-
-        while r.remaining() > 0 && out_idx < max_out {
-            let top = r.peek16();
-            let c = self.lookup[top as usize];
+        while ilen > 0 && out_idx < max_out {
+            let c = self.lookup[(icode >> 48) as usize];
 
             if c as i32 == self.esc_code && self.esc_code >= 0 {
-                r.skip(self.esc_len as usize);
-                output[out_idx] = r.read8();
+                icode_get(
+                    &mut icode, &mut ilen, &mut rem, &mut ncode,
+                    &mut nem, &buf, &mut word_pos, self.esc_len as i64,
+                );
+                output[out_idx] = (icode >> 56) as u8;
+                icode_get(
+                    &mut icode, &mut ilen, &mut rem, &mut ncode,
+                    &mut nem, &buf, &mut word_pos, 8,
+                );
             } else {
-                let n = self.code_lens[c as usize] as usize;
+                let n = self.code_lens[c as usize] as i64;
                 if n == 0 {
                     break;
                 }
-                r.skip(n);
+                icode_get(
+                    &mut icode, &mut ilen, &mut rem, &mut ncode,
+                    &mut nem, &buf, &mut word_pos, n,
+                );
                 output[out_idx] = c;
             }
             out_idx += 1;
@@ -288,86 +386,80 @@ impl Default for HuffmanCodec {
     fn default() -> Self { Self::new() }
 }
 
-// --- MSB-first bit I/O ---
+// --- 64-bit word bit packing (C-compatible) ---
 
-/// Writes bits MSB-first into a byte buffer.
-struct BitWriter<'a> {
-    buf: &'a mut [u8],
-    byte_pos: usize,
-    bit_pos: u8, // 0 = MSB of current byte, 7 = LSB
+/// Push `len` bits of `code` into the u64 accumulator, flushing full
+/// words to `output` in native byte order.  Mirrors the C `OCODE` macro.
+fn ocode_push(
+    ocode: &mut u64,
+    rem: &mut i32,
+    output: &mut [u8],
+    word_pos: &mut usize,
+    len: i32,
+    code: u64,
+) {
+    *rem -= len;
+    if *rem <= 0 {
+        *ocode |= code.checked_shr((-*rem) as u32).unwrap_or(0);
+        output[*word_pos..*word_pos + 8].copy_from_slice(&ocode.to_ne_bytes());
+        *word_pos += 8;
+        if *rem < 0 {
+            *rem += 64;
+            *ocode = code << *rem as u32;
+        } else {
+            *rem = 64;
+            *ocode = 0;
+        }
+    } else {
+        *ocode |= code << *rem as u32;
+    }
 }
 
-impl<'a> BitWriter<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        buf.fill(0);
-        Self { buf, byte_pos: 0, bit_pos: 0 }
-    }
-
-    /// Write `n` bits from `value` (MSB of value's lowest `n` bits first).
-    fn write(&mut self, n: u8, value: u16) {
-        for i in (0..n).rev() {
-            let bit = (value >> i) & 1;
-            if bit != 0 {
-                self.buf[self.byte_pos] |= 0x80 >> self.bit_pos;
-            }
-            self.bit_pos += 1;
-            if self.bit_pos == 8 {
-                self.bit_pos = 0;
-                self.byte_pos += 1;
+/// Consume `n` bits from `icode`, refilling from the next word when
+/// needed.  Mirrors the C `GET` macro.
+#[allow(clippy::too_many_arguments)]
+fn icode_get(
+    icode: &mut u64,
+    ilen: &mut i64,
+    rem: &mut i64,
+    ncode: &mut u64,
+    nem: &mut i64,
+    buf: &[u8],
+    word_pos: &mut usize,
+    n: i64,
+) {
+    *ilen -= n;
+    *icode <<= n as u32;
+    *rem -= n;
+    while *rem < 16 {
+        let z = 64 - *rem;
+        *icode |= ncode.checked_shr(*rem as u32).unwrap_or(0);
+        if *nem > z {
+            *nem -= z;
+            *ncode <<= z as u32;
+            *rem = 64;
+            break;
+        } else {
+            *rem += *nem;
+            if *rem >= *ilen {
+                break;
+            } else if *ilen - *rem < 64 {
+                // Partial last word: load byte-by-byte.
+                *nem = *ilen - *rem;
+                *ncode = 0;
+                for k in 0..(*nem as usize).div_ceil(8) {
+                    if *word_pos + k < buf.len() {
+                        *ncode |= (buf[*word_pos + k] as u64) << (56 - k * 8);
+                    }
+                }
+            } else {
+                *ncode = u64::from_ne_bytes(
+                    buf[*word_pos..*word_pos + 8].try_into().unwrap(),
+                );
+                *word_pos += 8;
+                *nem = 64;
             }
         }
-    }
-}
-
-/// Reads bits MSB-first from a byte buffer.
-struct BitReader<'a> {
-    buf: &'a [u8],
-    byte_pos: usize,
-    bit_pos: u8,
-    remaining: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(buf: &'a [u8], total_bits: usize) -> Self {
-        Self { buf, byte_pos: 0, bit_pos: 0, remaining: total_bits }
-    }
-
-    /// Peek at the next 16 bits (left-aligned) without consuming them.
-    fn peek16(&self) -> u16 {
-        // Assemble up to 3 bytes starting at current position.
-        let avail = self.remaining.min(16);
-        if avail == 0 { return 0; }
-
-        // Read 3 bytes from current position, shifted by bit_pos.
-        let b0 = *self.buf.get(self.byte_pos).unwrap_or(&0) as u32;
-        let b1 = *self.buf.get(self.byte_pos + 1).unwrap_or(&0) as u32;
-        let b2 = *self.buf.get(self.byte_pos + 2).unwrap_or(&0) as u32;
-
-        let combined = (b0 << 16) | (b1 << 8) | b2;
-        let shifted = combined << self.bit_pos;
-        // Take top 16 bits.
-        ((shifted >> 8) & 0xFFFF) as u16
-    }
-
-    /// Skip `n` bits.
-    fn skip(&mut self, n: usize) {
-        let total = self.bit_pos as usize + n;
-        self.byte_pos += total / 8;
-        self.bit_pos = (total % 8) as u8;
-        self.remaining = self.remaining.saturating_sub(n);
-    }
-
-    /// Read 8 bits as a byte.
-    fn read8(&mut self) -> u8 {
-        let b0 = *self.buf.get(self.byte_pos).unwrap_or(&0);
-        let b1 = *self.buf.get(self.byte_pos + 1).unwrap_or(&0);
-        let val = (b0 << self.bit_pos) | (b1 >> (8 - self.bit_pos));
-        self.skip(8);
-        val
-    }
-
-    fn remaining(&self) -> usize {
-        self.remaining
     }
 }
 
@@ -482,41 +574,6 @@ mod tests {
         let n_bytes = codec.decode(n_bits, &compressed, &mut decompressed);
         assert_eq!(n_bytes, data.len());
         assert_eq!(&decompressed[..n_bytes], &data[..]);
-    }
-
-    #[test]
-    fn bit_io_round_trip() {
-        // Verify our BitWriter and BitReader are consistent.
-        let mut buf = [0u8; 16];
-        let mut w = BitWriter::new(&mut buf);
-
-        // Write known patterns.
-        w.write(3, 0b101);   // 3 bits: 101
-        w.write(5, 0b11111); // 5 bits: 11111
-        w.write(2, 0b00);    // 2 bits: 00
-        w.write(4, 0b1010);  // 4 bits: 1010
-        // Total: 14 bits
-
-        let mut r = BitReader::new(&buf, 14);
-
-        // Read back and verify.
-        let p1 = r.peek16(); // should see 10111111001010xx... left-aligned
-        assert_eq!(p1 >> 13, 0b101, "first 3 bits");
-        r.skip(3);
-
-        let p2 = r.peek16();
-        assert_eq!(p2 >> 11, 0b11111, "next 5 bits");
-        r.skip(5);
-
-        let p3 = r.peek16();
-        assert_eq!(p3 >> 14, 0b00, "next 2 bits");
-        r.skip(2);
-
-        let p4 = r.peek16();
-        assert_eq!(p4 >> 12, 0b1010, "next 4 bits");
-        r.skip(4);
-
-        assert_eq!(r.remaining(), 0);
     }
 
     #[test]
