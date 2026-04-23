@@ -4,6 +4,11 @@ version = "0.1.0-pre.9"
 edition = "2024"
 description = "Rust implementation of the ONEcode file format"
 license = "BSD-3-Clause"
+readme = "README.md"
+repository = "https://github.com/wjv/onelib"
+authors = ["Johann Visagie <johann@visagie.za.net>"]
+keywords = ["onecode", "bioinformatics", "genomics", "file-format"]
+categories = ["science", "parser-implementations"]
 publish = false
 
 [dependencies]

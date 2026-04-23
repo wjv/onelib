@@ -1,5 +1,9 @@
 BSD 3-Clause Licence
 
+Original ONEcode format and C reference implementation:
+Copyright (c) Richard Durbin, Cambridge University and Eugene Myers 2019-
+
+This Rust implementation:
 Copyright (c) 2026, Max Planck Institute for Evolutionary Anthropology
 
 Redistribution and use in source and binary forms, with or without
