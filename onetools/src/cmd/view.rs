@@ -9,6 +9,8 @@ use onelib::schema::Schema;
 use onelib::types::{FieldType, Provenance};
 use onelib::writer::OneWriter;
 
+use crate::provenance::make_provenance;
+
 /// Convert between ASCII and binary ONEcode formats.
 #[derive(Debug, Args)]
 pub struct ViewArgs {
@@ -64,7 +66,15 @@ pub fn run(args: &ViewArgs, _use_colour: bool) -> Result<(), Box<dyn std::error:
     let is_binary = if args.header_only { false } else { args.binary };
 
     // Build provenance for our output.
-    let prov = make_provenance(args);
+    let prov = make_provenance(format!(
+        "onetools view{}{}{}",
+        if args.binary { " -b" } else { "" },
+        if args.header_only { " -H" } else { "" },
+        args.output
+            .as_ref()
+            .map(|p| format!(" -o {}", p.display()))
+            .unwrap_or_default(),
+    ));
 
     // Dispatch based on output target.
     if let Some(path) = &args.output {
@@ -134,67 +144,3 @@ fn write_bytes(
     Ok(())
 }
 
-fn make_provenance(args: &ViewArgs) -> Provenance {
-    let command = format!(
-        "onetools view{}{}{}",
-        if args.binary { " -b" } else { "" },
-        if args.header_only { " -H" } else { "" },
-        args.output
-            .as_ref()
-            .map(|p| format!(" -o {}", p.display()))
-            .unwrap_or_default(),
-    );
-    Provenance {
-        program: "onetools".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        command,
-        date: now_timestamp(),
-    }
-}
-
-fn now_timestamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let s = secs;
-    let days = s / 86400;
-    let time_of_day = s % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-
-    let mut y = 1970i64;
-    let mut remaining = days as i64;
-    loop {
-        let year_days = if is_leap(y) { 366 } else { 365 };
-        if remaining < year_days {
-            break;
-        }
-        remaining -= year_days;
-        y += 1;
-    }
-    let month_days: &[i64] = if is_leap(y) {
-        &[31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        &[31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-    let mut m = 0;
-    for &md in month_days {
-        if remaining < md {
-            break;
-        }
-        remaining -= md;
-        m += 1;
-    }
-
-    format!(
-        "{y:04}-{:02}-{:02}_{hours:02}:{minutes:02}:{seconds:02}",
-        m + 1,
-        remaining + 1,
-    )
-}
-
-fn is_leap(y: i64) -> bool {
-    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
-}

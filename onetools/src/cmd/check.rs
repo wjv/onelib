@@ -10,6 +10,8 @@ use onelib::reader::OneReader;
 use onelib::schema::Schema;
 use onelib::types::LineCounts;
 
+use crate::colour::ColourHelper;
+
 /// Validate a ONEcode file and check header counts.
 #[derive(Debug, Args)]
 pub struct CheckArgs {
@@ -226,42 +228,3 @@ fn print_usage<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-// --- colour helpers ---
-
-struct ColourHelper {
-    enabled: bool,
-}
-
-impl ColourHelper {
-    fn new(enabled: bool) -> Self {
-        Self { enabled }
-    }
-
-    fn c(&self, code: &str, text: &str) -> String {
-        if self.enabled {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_string()
-        }
-    }
-
-    fn path(&self, text: &str) -> String {
-        self.c("1", text) // bold
-    }
-
-    fn label(&self, text: &str) -> String {
-        self.c("36", text) // cyan
-    }
-
-    fn value(&self, text: &str) -> String {
-        self.c("1;37", text) // bold white
-    }
-
-    fn warning(&self, text: &str) -> String {
-        self.c("33", text) // yellow
-    }
-
-    fn ok(&self, text: &str) -> String {
-        self.c("32", text) // green
-    }
-}
