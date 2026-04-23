@@ -51,6 +51,8 @@ pub enum Command {
     Check(cmd::check::CheckArgs),
     /// Convert between sequence file formats.
     Convert(cmd::convert::ConvertArgs),
+    /// Compute sequence statistics.
+    Stat(cmd::stat::StatArgs),
     /// Convert between ASCII and binary ONEcode formats.
     View(cmd::view::ViewArgs),
 }
