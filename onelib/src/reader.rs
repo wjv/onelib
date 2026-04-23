@@ -944,6 +944,11 @@ impl<R: Read + Seek> OneReader<R> {
         self.int_field(idx)
     }
 
+    /// Get the raw list buffer bytes for the current line.
+    pub fn list_bytes(&self) -> &[u8] {
+        &self.list_buf
+    }
+
     /// Get the string data for a String or DNA field.
     pub fn string(&self) -> &str {
         std::str::from_utf8(&self.list_buf).expect("invalid UTF-8 in string field")

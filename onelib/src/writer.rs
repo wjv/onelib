@@ -142,6 +142,30 @@ impl<W: Write + Seek> OneWriter<W> {
         reader: &OneReader<R>,
         is_binary: bool,
     ) -> Result<Self> {
+        Self::from_reader_with_provenance(writer, reader, is_binary, &[])
+    }
+
+    /// Create a writer from an existing reader, adding extra provenance.
+    ///
+    /// Like `from_reader`, but appends `extra_provenance` records to the
+    /// provenance copied from the reader. This is the only way to add
+    /// provenance when using `from_reader`, since the prolog is written
+    /// immediately.
+    ///
+    // TODO: Both `new()` and `from_reader()` write the prolog eagerly,
+    // which prevents adding provenance or references after construction.
+    // A better design would defer prolog writing until the first
+    // `write_line()` call, allowing the natural sequence:
+    //   let mut w = OneWriter::from_reader(output, &reader, binary)?;
+    //   w.add_provenance(prov)?;
+    //   w.write_line(...)?;  // prolog written here
+    // That would make `from_reader_with_provenance` unnecessary.
+    pub fn from_reader_with_provenance<R: std::io::Read + Seek>(
+        writer: W,
+        reader: &OneReader<R>,
+        is_binary: bool,
+        extra_provenance: &[Provenance],
+    ) -> Result<Self> {
         let schema = reader.schema().clone();
         let n_field_max = schema
             .info
@@ -169,13 +193,16 @@ impl<W: Write + Seek> OneWriter<W> {
             }
         }
 
+        let mut provenance = reader.provenance().to_vec();
+        provenance.extend_from_slice(extra_provenance);
+
         let mut w = Self {
             inner: writer,
             schema_entry: schema,
             fields: vec![FieldSlot::Empty; n_field_max],
             counts,
             prolog_written: false,
-            provenance: reader.provenance().to_vec(),
+            provenance,
             references: reader.references().to_vec(),
             deferred: reader.deferred().to_vec(),
             file_type: reader.file_type.clone(),

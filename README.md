@@ -13,8 +13,8 @@ designed for the Vertebrate Genomes Project.
 **Early release — not yet intended for production use.** The API may change
 without notice.
 
-Version 0.1.0 — feature-complete for single-threaded read/write of ASCII and
-binary ONEcode files, fully cross-compatible with the C reference library.
+Feature-complete for single-threaded read/write of ASCII and binary ONEcode
+files, fully cross-compatible with the C reference library.
 
 ## Usage
 
