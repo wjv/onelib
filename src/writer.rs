@@ -1,15 +1,20 @@
-//! ASCII writer for ONEcode files.
+//! Writer for ONEcode files (ASCII and binary).
 //!
-//! Writes ONEcode files in ASCII format, including the prolog and data
-//! lines. Binary writing will be added in a later phase.
+//! Writes ONEcode files in both ASCII and binary formats, including the
+//! prolog, data lines, and (for binary) the footer with indices and codecs.
 
-use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{Seek, Write};
 
+use crate::codec;
+use crate::codec::huffman::HuffmanCodec;
 use crate::error::{OneError, Result};
 use crate::reader::{OneReader, VERSION_MAJOR, VERSION_MINOR};
-use crate::schema::SchemaEntry;
+use crate::schema::{LineInfo, SchemaEntry};
 use crate::types::{FieldType, LineCounts, Provenance, Reference};
+
+/// Default number of bytes to accumulate before building a Huffman codec.
+const CODEC_TRAINING_SIZE: usize = 100_000;
 
 /// A field value to be written.
 #[derive(Debug, Clone)]
@@ -20,16 +25,38 @@ enum FieldSlot {
     Empty,
 }
 
+impl FieldSlot {
+    fn as_int(&self) -> Result<i64> {
+        match self {
+            FieldSlot::Int(v) => Ok(*v),
+            _ => Err(OneError::Usage(format!("expected Int field, got {self:?}"))),
+        }
+    }
+
+    fn as_real(&self) -> Result<f64> {
+        match self {
+            FieldSlot::Real(v) => Ok(*v),
+            _ => Err(OneError::Usage(format!("expected Real field, got {self:?}"))),
+        }
+    }
+
+    fn as_char(&self) -> Result<u8> {
+        match self {
+            FieldSlot::Char(v) => Ok(*v),
+            _ => Err(OneError::Usage(format!("expected Char field, got {self:?}"))),
+        }
+    }
+}
+
 /// Writer for ONEcode files.
 ///
-/// Writes ONEcode files in ASCII format. The prolog (header) is written
-/// when the writer is created; data lines are written with `write_line`
-/// and its typed convenience methods.
-pub struct OneWriter<W: Write> {
-    inner: BufWriter<W>,
+/// Writes ONEcode files in ASCII or binary format. The prolog (header)
+/// is written when the writer is created; data lines are written with
+/// `write_line` and its typed convenience methods.
+pub struct OneWriter<W: Write + Seek> {
+    inner: W,
     schema_entry: SchemaEntry,
     fields: Vec<FieldSlot>,
-    n_field_max: usize,
 
     // Accumulated counts per line type.
     counts: HashMap<u8, LineCounts>,
@@ -45,14 +72,25 @@ pub struct OneWriter<W: Write> {
     // File identity.
     file_type: String,
     sub_type: Option<String>,
+
+    // Binary mode state.
+    is_binary: bool,
+    is_big_endian: bool,
+    data_start: u64,
+    bytes_written: u64,
+    indices: HashMap<u8, Vec<i64>>,
+    codecs: HashMap<u8, HuffmanCodec>,
+    codec_built: HashSet<u8>,
+    codec_tack: HashMap<u8, usize>,
 }
 
-impl<W: Write> OneWriter<W> {
-    /// Create a new ASCII writer for the given primary file type.
+impl<W: Write + Seek> OneWriter<W> {
+    /// Create a new writer for the given primary file type.
     pub fn new(
         writer: W,
         schema: &SchemaEntry,
         sub_type: Option<&str>,
+        is_binary: bool,
     ) -> Result<Self> {
         let n_field_max = schema
             .info
@@ -61,11 +99,22 @@ impl<W: Write> OneWriter<W> {
             .max()
             .unwrap_or(0);
 
+        let mut codecs = HashMap::new();
+        if is_binary {
+            // Initialise training codecs for line types with STRING fields.
+            for (&lt, li) in &schema.info {
+                if let Some(idx) = li.list_field
+                    && li.field_types[idx] == FieldType::String
+                {
+                    codecs.insert(lt, HuffmanCodec::new());
+                }
+            }
+        }
+
         let mut w = Self {
-            inner: BufWriter::new(writer),
+            inner: writer,
             schema_entry: schema.clone(),
             fields: vec![FieldSlot::Empty; n_field_max],
-            n_field_max,
             counts: HashMap::new(),
             prolog_written: false,
             provenance: Vec::new(),
@@ -73,6 +122,14 @@ impl<W: Write> OneWriter<W> {
             deferred: Vec::new(),
             file_type: schema.primary.clone(),
             sub_type: sub_type.map(String::from),
+            is_binary,
+            is_big_endian: cfg!(target_endian = "big"),
+            data_start: 0,
+            bytes_written: 0,
+            indices: HashMap::new(),
+            codecs,
+            codec_built: HashSet::new(),
+            codec_tack: HashMap::new(),
         };
 
         w.write_prolog()?;
@@ -80,41 +137,58 @@ impl<W: Write> OneWriter<W> {
     }
 
     /// Create a writer inheriting schema and metadata from a reader.
-    pub fn from_reader<R: std::io::Read + std::io::Seek>(
+    pub fn from_reader<R: std::io::Read + Seek>(
         writer: W,
         reader: &OneReader<R>,
+        is_binary: bool,
     ) -> Result<Self> {
+        let schema = reader.schema().clone();
+        let n_field_max = schema
+            .info
+            .values()
+            .map(|li| li.field_types.len())
+            .max()
+            .unwrap_or(0);
+
+        let mut codecs = HashMap::new();
+        if is_binary {
+            for (&lt, li) in &schema.info {
+                if let Some(idx) = li.list_field
+                    && li.field_types[idx] == FieldType::String
+                {
+                    codecs.insert(lt, HuffmanCodec::new());
+                }
+            }
+        }
+
+        // Copy header-declared counts from reader.
+        let mut counts = HashMap::new();
+        for &lt in schema.info.keys() {
+            if let Some(given) = reader.given_counts(lt) {
+                counts.insert(lt, given.clone());
+            }
+        }
+
         let mut w = Self {
-            inner: BufWriter::new(writer),
-            schema_entry: reader.schema().clone(),
-            fields: Vec::new(),
-            n_field_max: 0,
-            counts: HashMap::new(),
+            inner: writer,
+            schema_entry: schema,
+            fields: vec![FieldSlot::Empty; n_field_max],
+            counts,
             prolog_written: false,
             provenance: reader.provenance().to_vec(),
             references: reader.references().to_vec(),
             deferred: reader.deferred().to_vec(),
             file_type: reader.file_type.clone(),
             sub_type: reader.sub_type.clone(),
+            is_binary,
+            is_big_endian: cfg!(target_endian = "big"),
+            data_start: 0,
+            bytes_written: 0,
+            indices: HashMap::new(),
+            codecs,
+            codec_built: HashSet::new(),
+            codec_tack: HashMap::new(),
         };
-
-        w.n_field_max = w
-            .schema_entry
-            .info
-            .values()
-            .map(|li| li.field_types.len())
-            .max()
-            .unwrap_or(0);
-        w.fields = vec![FieldSlot::Empty; w.n_field_max];
-
-        // Copy header-declared counts from reader.
-        for (&lt, info) in &w.schema_entry.info {
-            if let Some(given) = reader.given_counts(lt) {
-                w.counts.insert(lt, given.clone());
-            } else {
-                let _ = info; // suppress unused warning
-            }
-        }
 
         w.write_prolog()?;
         Ok(w)
@@ -123,10 +197,9 @@ impl<W: Write> OneWriter<W> {
     /// Add a provenance record. Must be called before `write_line`.
     pub fn add_provenance(&mut self, prov: Provenance) -> Result<()> {
         if self.prolog_written {
-            return Err(OneError::Parse {
-                line: 0,
-                message: "provenance must be added before writing data".to_string(),
-            });
+            return Err(OneError::Usage(
+                "provenance must be added before writing data".to_string(),
+            ));
         }
         self.provenance.push(prov);
         Ok(())
@@ -135,10 +208,9 @@ impl<W: Write> OneWriter<W> {
     /// Add a reference record. Must be called before `write_line`.
     pub fn add_reference(&mut self, filename: &str, count: i64) -> Result<()> {
         if self.prolog_written {
-            return Err(OneError::Parse {
-                line: 0,
-                message: "references must be added before writing data".to_string(),
-            });
+            return Err(OneError::Usage(
+                "references must be added before writing data".to_string(),
+            ));
         }
         self.references.push(Reference {
             filename: filename.to_string(),
@@ -172,110 +244,16 @@ impl<W: Write> OneWriter<W> {
             .schema_entry
             .info
             .get(&line_type)
-            .ok_or_else(|| OneError::Parse {
-                line: 0,
-                message: format!("unknown line type '{}'", line_type as char),
+            .ok_or_else(|| {
+                OneError::Usage(format!("unknown line type '{}'", line_type as char))
             })?
             .clone();
 
-        write!(self.inner, "{}", line_type as char).map_err(write_err)?;
-
-        let mut list_len: i64 = 0;
-
-        for (i, &ft) in li.field_types.iter().enumerate() {
-            match ft {
-                FieldType::Int => {
-                    let val = match &self.fields[i] {
-                        FieldSlot::Int(v) => *v,
-                        _ => {
-                            return Err(OneError::Parse {
-                                line: 0,
-                                message: format!("field {i}: expected Int"),
-                            })
-                        }
-                    };
-                    write!(self.inner, " {val}").map_err(write_err)?;
-                }
-                FieldType::Real => {
-                    let val = match &self.fields[i] {
-                        FieldSlot::Real(v) => *v,
-                        _ => {
-                            return Err(OneError::Parse {
-                                line: 0,
-                                message: format!("field {i}: expected Real"),
-                            })
-                        }
-                    };
-                    write!(self.inner, " {val}").map_err(write_err)?;
-                }
-                FieldType::Char => {
-                    let val = match &self.fields[i] {
-                        FieldSlot::Char(v) => *v,
-                        _ => {
-                            return Err(OneError::Parse {
-                                line: 0,
-                                message: format!("field {i}: expected Char"),
-                            })
-                        }
-                    };
-                    write!(self.inner, " {}", val as char).map_err(write_err)?;
-                }
-                FieldType::String | FieldType::Dna => {
-                    let data = list.ok_or_else(|| OneError::Parse {
-                        line: 0,
-                        message: "String/DNA field requires list data".to_string(),
-                    })?;
-                    list_len = data.len() as i64;
-                    write!(self.inner, " {} ", data.len()).map_err(write_err)?;
-                    self.inner.write_all(data).map_err(write_err)?;
-                }
-                FieldType::IntList => {
-                    let data = list.ok_or_else(|| OneError::Parse {
-                        line: 0,
-                        message: "IntList field requires list data".to_string(),
-                    })?;
-                    let count = data.len() / 8;
-                    list_len = count as i64;
-                    write!(self.inner, " {count}").map_err(write_err)?;
-                    for chunk in data.chunks_exact(8) {
-                        let val = i64::from_le_bytes(chunk.try_into().unwrap());
-                        write!(self.inner, " {val}").map_err(write_err)?;
-                    }
-                }
-                FieldType::RealList => {
-                    let data = list.ok_or_else(|| OneError::Parse {
-                        line: 0,
-                        message: "RealList field requires list data".to_string(),
-                    })?;
-                    let count = data.len() / 8;
-                    list_len = count as i64;
-                    write!(self.inner, " {count}").map_err(write_err)?;
-                    for chunk in data.chunks_exact(8) {
-                        let val = f64::from_le_bytes(chunk.try_into().unwrap());
-                        write!(self.inner, " {val}").map_err(write_err)?;
-                    }
-                }
-                FieldType::StringList => {
-                    let data = list.ok_or_else(|| OneError::Parse {
-                        line: 0,
-                        message: "StringList field requires list data".to_string(),
-                    })?;
-                    // Data is null-separated strings.
-                    let strings: Vec<&[u8]> = data
-                        .split(|&b| b == 0)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    list_len = strings.len() as i64;
-                    write!(self.inner, " {}", strings.len()).map_err(write_err)?;
-                    for s in &strings {
-                        write!(self.inner, " {} ", s.len()).map_err(write_err)?;
-                        self.inner.write_all(s).map_err(write_err)?;
-                    }
-                }
-            }
-        }
-
-        writeln!(self.inner).map_err(write_err)?;
+        let list_len = if self.is_binary {
+            self.write_line_binary(line_type, &li, list)?
+        } else {
+            self.write_line_ascii(line_type, &li, list)?
+        };
 
         // Update accumulated counts.
         let accum = self.counts.entry(line_type).or_default();
@@ -336,24 +314,22 @@ impl<W: Write> OneWriter<W> {
         self.write_line(line_type, Some(&buf))
     }
 
-    /// Write a comment on the current line.
-    ///
-    /// In ASCII mode, this is not yet supported (comments are written
-    /// inline on data lines in the C library). This method is a
-    /// placeholder for the binary writing phase.
+    /// Write a comment on the current line (placeholder — not yet
+    /// supported in either mode).
     pub fn write_comment(&mut self, _comment: &str) -> Result<()> {
-        // ASCII comments would need to be appended to the previous line,
-        // which is already flushed. Defer to binary phase.
         Ok(())
     }
 
-    /// Finish writing and flush all buffered data.
+    /// Finish writing, flush all data, and return the underlying writer.
     ///
-    /// In ASCII mode, this simply flushes the buffer. In binary mode
-    /// (future), this would write the footer.
-    pub fn close(mut self) -> Result<()> {
+    /// For binary mode, writes the footer (counts, indices, codecs,
+    /// footer offset).
+    pub fn close(mut self) -> Result<W> {
+        if self.is_binary {
+            self.write_footer()?;
+        }
         self.inner.flush().map_err(write_err)?;
-        Ok(())
+        Ok(self.inner)
     }
 
     /// Get the accumulated counts for a line type.
@@ -445,9 +421,8 @@ impl<W: Write> OneWriter<W> {
                 .map_err(write_err)?;
         }
 
-        // Count/max/total lines are written from the header-declared
-        // counts if we have them (e.g. from from_reader). For a fresh
-        // writer, these are not known until close().
+        // Count/max/total lines (from header-declared counts, e.g. via
+        // from_reader).
         for (&lt, lc) in &self.counts {
             if lc.count > 0 {
                 writeln!(self.inner, "# {} {}", lt as char, lc.count)
@@ -463,9 +438,422 @@ impl<W: Write> OneWriter<W> {
             }
         }
 
+        // Binary marker.
+        if self.is_binary {
+            let big = if self.is_big_endian { 1 } else { 0 };
+            writeln!(self.inner, "$ {big}").map_err(write_err)?;
+            self.inner.flush().map_err(write_err)?;
+            self.data_start = self.inner.stream_position().map_err(write_err)?;
+
+            // Initialise index[0] for each object type.
+            for (&lt, li) in &self.schema_entry.info {
+                if li.is_object {
+                    self.indices.insert(lt, vec![self.data_start as i64]);
+                }
+            }
+
+            // Reset accumulated counts for binary — the footer will
+            // contain the actual counts from writing, not the header
+            // declarations.
+            self.counts.clear();
+        }
+
         self.prolog_written = true;
         Ok(())
     }
+
+    // --- ASCII writing ---
+
+    fn write_line_ascii(
+        &mut self,
+        line_type: u8,
+        li: &LineInfo,
+        list: Option<&[u8]>,
+    ) -> Result<i64> {
+        write!(self.inner, "{}", line_type as char).map_err(write_err)?;
+
+        let mut list_len: i64 = 0;
+
+        for (i, &ft) in li.field_types.iter().enumerate() {
+            if ft.is_list() {
+                let data = require_list(list)?;
+                list_len = list_len_for(ft, data);
+                write!(self.inner, " {list_len}").map_err(write_err)?;
+                // List data is written after the field loop, per type.
+                match ft {
+                    FieldType::String | FieldType::Dna => {
+                        write!(self.inner, " ").map_err(write_err)?;
+                        self.inner.write_all(data).map_err(write_err)?;
+                    }
+                    FieldType::IntList => {
+                        for chunk in data.chunks_exact(8) {
+                            let val = i64::from_le_bytes(chunk.try_into().unwrap());
+                            write!(self.inner, " {val}").map_err(write_err)?;
+                        }
+                    }
+                    FieldType::RealList => {
+                        for chunk in data.chunks_exact(8) {
+                            let val = f64::from_le_bytes(chunk.try_into().unwrap());
+                            write!(self.inner, " {val}").map_err(write_err)?;
+                        }
+                    }
+                    FieldType::StringList => {
+                        let strings = split_string_list(data);
+                        for s in &strings {
+                            write!(self.inner, " {} ", s.len()).map_err(write_err)?;
+                            self.inner.write_all(s).map_err(write_err)?;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match ft {
+                    FieldType::Int => {
+                        let val = self.fields[i].as_int()?;
+                        write!(self.inner, " {val}").map_err(write_err)?;
+                    }
+                    FieldType::Real => {
+                        let val = self.fields[i].as_real()?;
+                        write!(self.inner, " {val}").map_err(write_err)?;
+                    }
+                    FieldType::Char => {
+                        let val = self.fields[i].as_char()?;
+                        write!(self.inner, " {}", val as char).map_err(write_err)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        writeln!(self.inner).map_err(write_err)?;
+        Ok(list_len)
+    }
+
+    // --- binary writing ---
+
+    fn write_line_binary(
+        &mut self,
+        line_type: u8,
+        li: &LineInfo,
+        list: Option<&[u8]>,
+    ) -> Result<i64> {
+        let list_ft = li.list_field.map(|i| li.field_types[i]);
+        let use_codec = match list_ft {
+            Some(FieldType::Dna) => true,
+            Some(FieldType::String) => self.codec_built.contains(&line_type),
+            _ => false,
+        };
+
+        // Record index entry for objects.
+        if li.is_object {
+            let pos = self.data_start + self.bytes_written;
+            self.indices
+                .entry(line_type)
+                .or_default()
+                .push(pos as i64);
+        }
+
+        // Type code byte.
+        let mut type_code = binary_type_pack(line_type);
+        if use_codec {
+            type_code |= 0x01;
+        }
+        self.inner.write_all(&[type_code]).map_err(write_err)?;
+        self.bytes_written += 1;
+
+        // Write fields.
+        let mut list_len: i64 = 0;
+        for (i, &ft) in li.field_types.iter().enumerate() {
+            if ft.is_list() {
+                let data = require_list(list)?;
+                list_len = list_len_for(ft, data);
+                let n = codec::ltf::write(list_len, &mut self.inner)
+                    .map_err(write_err)?;
+                self.bytes_written += n as u64;
+            } else {
+                match ft {
+                    FieldType::Int => {
+                        let val = self.fields[i].as_int()?;
+                        let n = codec::ltf::write(val, &mut self.inner)
+                            .map_err(write_err)?;
+                        self.bytes_written += n as u64;
+                    }
+                    FieldType::Real => {
+                        let val = self.fields[i].as_real()?;
+                        let bytes = if self.is_big_endian {
+                            val.to_be_bytes()
+                        } else {
+                            val.to_le_bytes()
+                        };
+                        self.inner.write_all(&bytes).map_err(write_err)?;
+                        self.bytes_written += 8;
+                    }
+                    FieldType::Char => {
+                        let val = self.fields[i].as_char()?;
+                        self.inner.write_all(&[val]).map_err(write_err)?;
+                        self.bytes_written += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Write list data.
+        if let Some(ft) = list_ft {
+            let data = list.unwrap_or(&[]);
+            if list_len > 0 {
+                match ft {
+                    FieldType::Dna => {
+                        // 2-bit DNA compression.
+                        let compressed_len = data.len().div_ceil(4);
+                        let mut compressed = vec![0u8; compressed_len];
+                        codec::dna::compress(data, &mut compressed);
+                        let n_bits = (data.len() * 2) as i64;
+                        let n = codec::ltf::write(n_bits, &mut self.inner)
+                            .map_err(write_err)?;
+                        self.inner.write_all(&compressed).map_err(write_err)?;
+                        self.bytes_written += n as u64 + compressed_len as u64;
+                    }
+                    FieldType::String => {
+                        if use_codec {
+                            // Huffman-compressed string.
+                            let hc = self.codecs.get(&line_type).unwrap();
+                            let mut compressed = vec![0u8; data.len() * 2];
+                            let n_bits = hc.encode(data, &mut compressed);
+                            let n_bytes = n_bits.div_ceil(8);
+                            let n = codec::ltf::write(n_bits as i64, &mut self.inner)
+                                .map_err(write_err)?;
+                            self.inner
+                                .write_all(&compressed[..n_bytes])
+                                .map_err(write_err)?;
+                            self.bytes_written += n as u64 + n_bytes as u64;
+                        } else {
+                            // Raw string data.
+                            self.inner.write_all(data).map_err(write_err)?;
+                            self.bytes_written += data.len() as u64;
+
+                            // Accumulate histogram for codec training.
+                            if let Some(hc) = self.codecs.get_mut(&line_type) {
+                                hc.add_to_histogram(data);
+                                let tack = self
+                                    .codec_tack
+                                    .entry(line_type)
+                                    .or_default();
+                                *tack += data.len();
+                                if *tack > CODEC_TRAINING_SIZE {
+                                    hc.build(true);
+                                    self.codec_built.insert(line_type);
+                                }
+                            }
+                        }
+                    }
+                    FieldType::IntList => {
+                        // INT_LIST: first value (LTF) + compacted deltas.
+                        let values: Vec<i64> = data
+                            .chunks_exact(8)
+                            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                            .collect();
+                        let n = codec::ltf::write(values[0], &mut self.inner)
+                            .map_err(write_err)?;
+                        self.bytes_written += n as u64;
+
+                        if values.len() > 1 {
+                            let mut data_copy = values;
+                            let (compacted, byte_width) = codec::int_list::compact(
+                                &mut data_copy,
+                                self.is_big_endian,
+                            );
+                            self.inner
+                                .write_all(&[byte_width])
+                                .map_err(write_err)?;
+                            self.inner
+                                .write_all(&compacted)
+                                .map_err(write_err)?;
+                            self.bytes_written +=
+                                1 + compacted.len() as u64;
+                        }
+                    }
+                    FieldType::RealList => {
+                        // Raw 8-byte values.
+                        self.inner.write_all(data).map_err(write_err)?;
+                        self.bytes_written += data.len() as u64;
+                    }
+                    FieldType::StringList => {
+                        // STRING_LIST: written as ASCII (matching C).
+                        let strings = split_string_list(data);
+                        for s in &strings {
+                            let text = format!(
+                                " {} {}",
+                                s.len(),
+                                std::str::from_utf8(s).unwrap_or("")
+                            );
+                            self.inner
+                                .write_all(text.as_bytes())
+                                .map_err(write_err)?;
+                            self.bytes_written += text.len() as u64;
+                        }
+                    }
+                    _ => {} // non-list types already handled
+                }
+            }
+        }
+
+        Ok(list_len)
+    }
+
+    // --- footer writing ---
+
+    fn write_footer(&mut self) -> Result<()> {
+        // Terminate binary data section.
+        self.inner.write_all(b"\n").map_err(write_err)?;
+        self.inner.flush().map_err(write_err)?;
+
+        let footer_offset = self.inner.stream_position().map_err(write_err)?;
+
+        // ASCII count lines.
+        for (&lt, lc) in &self.counts {
+            if lc.count > 0 {
+                writeln!(self.inner, "# {} {}", lt as char, lc.count)
+                    .map_err(write_err)?;
+            }
+            if lc.max > 0 {
+                writeln!(self.inner, "@ {} {}", lt as char, lc.max)
+                    .map_err(write_err)?;
+            }
+            if lc.total > 0 {
+                writeln!(self.inner, "+ {} {}", lt as char, lc.total)
+                    .map_err(write_err)?;
+            }
+        }
+
+        // Binary index lines (&).
+        let index_entries: Vec<(u8, Vec<i64>)> = self
+            .indices
+            .iter()
+            .filter(|(_, idx)| idx.len() > 1)
+            .map(|(&lt, idx)| (lt, idx.clone()))
+            .collect();
+        for (lt, idx) in &index_entries {
+            self.write_footer_index(*lt, idx)?;
+        }
+
+        // Binary codec lines (;).
+        let codec_entries: Vec<(u8, Vec<u8>)> = self
+            .codecs
+            .iter()
+            .filter(|(lt, _)| self.codec_built.contains(lt))
+            .map(|(&lt, hc)| {
+                let mut buf = vec![0u8; HuffmanCodec::max_serial_size()];
+                let n = hc.serialise(&mut buf);
+                buf.truncate(n);
+                (lt, buf)
+            })
+            .collect();
+        for (lt, data) in &codec_entries {
+            self.write_footer_codec(*lt, data)?;
+        }
+
+        // End marker.
+        writeln!(self.inner, "^").map_err(write_err)?;
+
+        // Footer offset (8 bytes, native endian).
+        let offset_bytes = if self.is_big_endian {
+            (footer_offset as i64).to_be_bytes()
+        } else {
+            (footer_offset as i64).to_le_bytes()
+        };
+        self.inner.write_all(&offset_bytes).map_err(write_err)?;
+
+        Ok(())
+    }
+
+    fn write_footer_index(&mut self, lt: u8, idx: &[i64]) -> Result<()> {
+        // Binary & line: type code + CHAR field + INT_LIST data.
+        let type_code = binary_type_pack_special(b'&');
+        self.inner.write_all(&[type_code]).map_err(write_err)?;
+
+        // CHAR field: the line type being indexed.
+        self.inner.write_all(&[lt]).map_err(write_err)?;
+
+        // INT_LIST length.
+        let len = idx.len() as i64;
+        codec::ltf::write(len, &mut self.inner).map_err(write_err)?;
+
+        // First value (LTF).
+        codec::ltf::write(idx[0], &mut self.inner).map_err(write_err)?;
+
+        // Compacted rest.
+        if idx.len() > 1 {
+            let mut data = idx.to_vec();
+            let (compacted, byte_width) =
+                codec::int_list::compact(&mut data, self.is_big_endian);
+            self.inner.write_all(&[byte_width]).map_err(write_err)?;
+            self.inner.write_all(&compacted).map_err(write_err)?;
+        }
+
+        Ok(())
+    }
+
+    fn write_footer_codec(&mut self, lt: u8, data: &[u8]) -> Result<()> {
+        // Binary ; line: type code + CHAR field + STRING data.
+        let type_code = binary_type_pack_special(b';');
+        self.inner.write_all(&[type_code]).map_err(write_err)?;
+
+        // CHAR field: the line type this codec is for.
+        self.inner.write_all(&[lt]).map_err(write_err)?;
+
+        // STRING length + raw data.
+        codec::ltf::write(data.len() as i64, &mut self.inner).map_err(write_err)?;
+        self.inner.write_all(data).map_err(write_err)?;
+
+        Ok(())
+    }
+}
+
+// --- helpers ---
+
+/// Compute the binary code byte for an alphabetic line type character.
+fn binary_type_pack(lt: u8) -> u8 {
+    let idx = if lt.is_ascii_uppercase() {
+        (lt - b'A') as u16
+    } else if lt.is_ascii_lowercase() {
+        (26 + lt - b'a') as u16
+    } else {
+        return 0;
+    };
+    ((idx << 1) | 0x80) as u8
+}
+
+/// Compute the binary code byte for special (non-alphabetic) line types.
+fn binary_type_pack_special(ch: u8) -> u8 {
+    match ch {
+        b';' => 0xe8,
+        b'&' => 0xea,
+        b'/' => 0xec,
+        b'.' => 0xee,
+        _ => 0,
+    }
+}
+
+/// Compute the logical list length from raw byte data.
+fn list_len_for(ft: FieldType, data: &[u8]) -> i64 {
+    match ft {
+        FieldType::String | FieldType::Dna => data.len() as i64,
+        FieldType::IntList | FieldType::RealList => (data.len() / 8) as i64,
+        FieldType::StringList => split_string_list(data).len() as i64,
+        _ => 0,
+    }
+}
+
+/// Split null-separated byte data into individual strings.
+fn split_string_list(data: &[u8]) -> Vec<&[u8]> {
+    data.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn require_list(list: Option<&[u8]>) -> Result<&[u8]> {
+    list.ok_or_else(|| OneError::Usage("list field requires list data".to_string()))
 }
 
 fn write_err(e: std::io::Error) -> OneError {
@@ -487,23 +875,30 @@ mod tests {
         schema.entries[0].clone()
     }
 
+    fn write_to_buf(
+        schema: &SchemaEntry,
+        is_binary: bool,
+        f: impl FnOnce(&mut OneWriter<Cursor<Vec<u8>>>) -> Result<()>,
+    ) -> Vec<u8> {
+        let mut writer =
+            OneWriter::new(Cursor::new(Vec::new()), schema, None, is_binary).unwrap();
+        f(&mut writer).unwrap();
+        writer.close().unwrap().into_inner()
+    }
+
+    // --- ASCII tests ---
+
     #[test]
     fn write_and_read_back_seq() {
         let schema = make_seq_schema();
-        let mut buf = Vec::new();
+        let buf = write_to_buf(&schema, false, |w| {
+            w.write_dna_line(b'S', "acgtacgt")?;
+            w.write_string_line(b'I', "seq1")?;
+            w.write_dna_line(b'S', "tgca")?;
+            w.write_string_line(b'I', "seq2")?;
+            Ok(())
+        });
 
-        {
-            let mut writer = OneWriter::new(&mut buf, &schema, None).unwrap();
-
-            writer.write_dna_line(b'S', "acgtacgt").unwrap();
-            writer.write_string_line(b'I', "seq1").unwrap();
-            writer.write_dna_line(b'S', "tgca").unwrap();
-            writer.write_string_line(b'I', "seq2").unwrap();
-
-            writer.close().unwrap();
-        }
-
-        // Read it back.
         let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
         assert_eq!(reader.file_type, "seq");
 
@@ -528,19 +923,15 @@ mod tests {
 
     #[test]
     fn write_int_field() {
-        let schema =
-            Schema::from_text("P 3 foo\nO B 1 3 INT\n").unwrap();
+        let schema = Schema::from_text("P 3 foo\nO B 1 3 INT\n").unwrap();
         let entry = &schema.entries[0];
-        let mut buf = Vec::new();
-
-        {
-            let mut writer = OneWriter::new(&mut buf, entry, None).unwrap();
-            writer.set_int(0, 42);
-            writer.write_line(b'B', None).unwrap();
-            writer.set_int(0, -7);
-            writer.write_line(b'B', None).unwrap();
-            writer.close().unwrap();
-        }
+        let buf = write_to_buf(entry, false, |w| {
+            w.set_int(0, 42);
+            w.write_line(b'B', None)?;
+            w.set_int(0, -7);
+            w.write_line(b'B', None)?;
+            Ok(())
+        });
 
         let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
 
@@ -560,17 +951,14 @@ mod tests {
         )
         .unwrap();
         let entry = &schema.entries[0];
-        let mut buf = Vec::new();
-
-        {
-            let mut writer = OneWriter::new(&mut buf, entry, None).unwrap();
-            writer.write_dna_line(b'S', "acgt").unwrap();
-            writer.set_int(0, 5);
-            writer.set_char(1, b'N');
-            writer.set_int(2, 3);
-            writer.write_line(b'N', None).unwrap();
-            writer.close().unwrap();
-        }
+        let buf = write_to_buf(entry, false, |w| {
+            w.write_dna_line(b'S', "acgt")?;
+            w.set_int(0, 5);
+            w.set_char(1, b'N');
+            w.set_int(2, 3);
+            w.write_line(b'N', None)?;
+            Ok(())
+        });
 
         let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
 
@@ -585,45 +973,32 @@ mod tests {
     #[test]
     fn write_with_provenance() {
         let schema = make_seq_schema();
-        let mut buf = Vec::new();
+        let buf = write_to_buf(&schema, false, |w| {
+            w.write_dna_line(b'S', "acgt")?;
+            Ok(())
+        });
 
-        {
-            let mut writer = OneWriter::new(&mut buf, &schema, None).unwrap();
-            // Provenance must be added before the prolog is written, but
-            // our current design writes the prolog in new(). For now,
-            // test that from_reader inherits provenance.
-            writer.write_dna_line(b'S', "acgt").unwrap();
-            writer.close().unwrap();
-        }
-
-        let reader = OneReader::open(Cursor::new(&buf), None, None).unwrap();
+        let reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
         assert_eq!(reader.file_type, "seq");
     }
 
     #[test]
     fn round_trip_via_from_reader() {
-        // Write a file, read it, then write it again via from_reader.
         let schema = make_seq_schema();
-        let mut buf1 = Vec::new();
-
-        {
-            let mut w = OneWriter::new(&mut buf1, &schema, None).unwrap();
-            w.write_dna_line(b'S', "acgtacgt").unwrap();
-            w.write_string_line(b'I', "test1").unwrap();
-            w.close().unwrap();
-        }
+        let buf1 = write_to_buf(&schema, false, |w| {
+            w.write_dna_line(b'S', "acgtacgt")?;
+            w.write_string_line(b'I', "test1")?;
+            Ok(())
+        });
 
         let reader = OneReader::open(Cursor::new(&buf1), None, None).unwrap();
-        let mut buf2 = Vec::new();
 
-        {
-            let mut w = OneWriter::from_reader(&mut buf2, &reader).unwrap();
-            w.write_dna_line(b'S', "acgtacgt").unwrap();
-            w.write_string_line(b'I', "test1").unwrap();
-            w.close().unwrap();
-        }
+        let mut w =
+            OneWriter::from_reader(Cursor::new(Vec::new()), &reader, false).unwrap();
+        w.write_dna_line(b'S', "acgtacgt").unwrap();
+        w.write_string_line(b'I', "test1").unwrap();
+        let buf2 = w.close().unwrap().into_inner();
 
-        // Read the second file and verify.
         let mut reader2 = OneReader::open(Cursor::new(buf2), None, None).unwrap();
         assert_eq!(reader2.file_type, "seq");
 
@@ -638,16 +1013,12 @@ mod tests {
 
     #[test]
     fn write_int_list() {
-        let schema =
-            Schema::from_text("P 3 foo\nO L 1 8 INT_LIST\n").unwrap();
+        let schema = Schema::from_text("P 3 foo\nO L 1 8 INT_LIST\n").unwrap();
         let entry = &schema.entries[0];
-        let mut buf = Vec::new();
-
-        {
-            let mut w = OneWriter::new(&mut buf, entry, None).unwrap();
-            w.write_int_list_line(b'L', &[10, 20, 30]).unwrap();
-            w.close().unwrap();
-        }
+        let buf = write_to_buf(entry, false, |w| {
+            w.write_int_list_line(b'L', &[10, 20, 30])?;
+            Ok(())
+        });
 
         let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
         let t = reader.read_line().unwrap();
@@ -658,9 +1029,8 @@ mod tests {
     #[test]
     fn accumulated_counts() {
         let schema = make_seq_schema();
-        let mut buf = Vec::new();
-
-        let mut w = OneWriter::new(&mut buf, &schema, None).unwrap();
+        let mut w =
+            OneWriter::new(Cursor::new(Vec::new()), &schema, None, false).unwrap();
         w.write_dna_line(b'S', "acgtacgt").unwrap();
         w.write_string_line(b'I', "seq1").unwrap();
         w.write_dna_line(b'S', "tg").unwrap();
@@ -677,5 +1047,167 @@ mod tests {
         assert_eq!(i_counts.total, 8);
 
         w.close().unwrap();
+    }
+
+    // --- binary tests ---
+
+    #[test]
+    fn binary_round_trip_seq() {
+        let schema = make_seq_schema();
+        let buf = write_to_buf(&schema, true, |w| {
+            w.write_dna_line(b'S', "acgtacgt")?;
+            w.write_string_line(b'I', "seq1")?;
+            w.write_dna_line(b'S', "tgca")?;
+            w.write_string_line(b'I', "seq2")?;
+            Ok(())
+        });
+
+        let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+        assert_eq!(reader.file_type, "seq");
+        assert!(reader.is_binary());
+
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'S'));
+        assert_eq!(reader.list_len(), 8);
+        assert_eq!(reader.dna_chars(), "acgtacgt");
+
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'I'));
+        assert_eq!(reader.string(), "seq1");
+
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'S'));
+        assert_eq!(reader.dna_chars(), "tgca");
+
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'I'));
+        assert_eq!(reader.string(), "seq2");
+
+        assert_eq!(reader.read_line().unwrap(), None);
+    }
+
+    #[test]
+    fn binary_footer_counts() {
+        let schema = make_seq_schema();
+        let buf = write_to_buf(&schema, true, |w| {
+            w.write_dna_line(b'S', "acgtacgt")?;
+            w.write_string_line(b'I', "seq1")?;
+            w.write_dna_line(b'S', "tg")?;
+            w.write_string_line(b'I', "seq2")?;
+            Ok(())
+        });
+
+        let reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+        let s_counts = reader.given_counts(b'S').unwrap();
+        assert_eq!(s_counts.count, 2);
+        assert_eq!(s_counts.max, 8);
+        assert_eq!(s_counts.total, 10);
+
+        let i_counts = reader.given_counts(b'I').unwrap();
+        assert_eq!(i_counts.count, 2);
+        assert_eq!(i_counts.max, 4);
+        assert_eq!(i_counts.total, 8);
+    }
+
+    #[test]
+    fn binary_int_list_round_trip() {
+        let schema = Schema::from_text("P 3 foo\nO L 1 8 INT_LIST\n").unwrap();
+        let entry = &schema.entries[0];
+        let buf = write_to_buf(entry, true, |w| {
+            w.write_int_list_line(b'L', &[100, 200, 300])?;
+            w.write_int_list_line(b'L', &[42])?;
+            w.write_int_list_line(b'L', &[-5, 0, 5, 10])?;
+            Ok(())
+        });
+
+        let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+
+        reader.read_line().unwrap();
+        assert_eq!(reader.int_list(), vec![100, 200, 300]);
+
+        reader.read_line().unwrap();
+        assert_eq!(reader.int_list(), vec![42]);
+
+        reader.read_line().unwrap();
+        assert_eq!(reader.int_list(), vec![-5, 0, 5, 10]);
+    }
+
+    #[test]
+    fn binary_ascii_data_match() {
+        // Write the same data in ASCII and binary, read both back, compare.
+        let schema = make_seq_schema();
+        let write_data = |w: &mut OneWriter<Cursor<Vec<u8>>>| -> Result<()> {
+            w.write_dna_line(b'S', "acgtacgtaacc")?;
+            w.write_string_line(b'I', "seq1")?;
+            w.write_dna_line(b'S', "tgcatgca")?;
+            w.write_string_line(b'I', "seq2")?;
+            w.write_dna_line(b'S', "aaaa")?;
+            w.write_string_line(b'I', "seq3")?;
+            Ok(())
+        };
+
+        let ascii_buf = write_to_buf(&schema, false, write_data);
+        let binary_buf = write_to_buf(&schema, true, write_data);
+
+        let mut a = OneReader::open(Cursor::new(ascii_buf), None, None).unwrap();
+        let mut b = OneReader::open(Cursor::new(binary_buf), None, None).unwrap();
+
+        assert!(!a.is_binary());
+        assert!(b.is_binary());
+
+        loop {
+            let at = a.read_line().unwrap();
+            let bt = b.read_line().unwrap();
+            assert_eq!(at, bt, "line type mismatch");
+            match (at, bt) {
+                (None, None) => break,
+                (Some(at), Some(_)) => {
+                    let li = a.schema().info.get(&at).unwrap();
+                    if li.list_field.is_some() {
+                        assert_eq!(
+                            a.list_len(),
+                            b.list_len(),
+                            "list_len mismatch on '{}'",
+                            at as char
+                        );
+                        assert_eq!(
+                            a.string(),
+                            b.string(),
+                            "list data mismatch on '{}'",
+                            at as char
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn binary_index_and_goto() {
+        let schema = make_seq_schema();
+        let buf = write_to_buf(&schema, true, |w| {
+            w.write_dna_line(b'S', "aaaa")?;
+            w.write_string_line(b'I', "s1")?;
+            w.write_dna_line(b'S', "cccc")?;
+            w.write_string_line(b'I', "s2")?;
+            w.write_dna_line(b'S', "gggg")?;
+            w.write_string_line(b'I', "s3")?;
+            Ok(())
+        });
+
+        let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+
+        // Read the third sequence via goto.
+        reader.goto(b'S', 3).unwrap();
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'S'));
+        assert_eq!(reader.dna_chars(), "gggg");
+
+        // Go back to the first sequence.
+        reader.goto(b'S', 1).unwrap();
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'S'));
+        assert_eq!(reader.dna_chars(), "aaaa");
     }
 }

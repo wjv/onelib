@@ -34,6 +34,9 @@ pub enum OneError {
 
     #[error("codec error: {0}")]
     Codec(String),
+
+    #[error("{0}")]
+    Usage(String),
 }
 
 /// Extension trait for attaching path context to [`std::io::Result`].
