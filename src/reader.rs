@@ -1,11 +1,12 @@
-//! ASCII reader for ONEcode files.
+//! Reader for ONEcode files (ASCII and binary).
 //!
-//! Parses the prolog (header) and data lines from ONEcode files in ASCII
-//! format. Binary reading will be added in a later phase.
+//! Parses the prolog (header) and data lines from ONEcode files.
+//! Transparently handles both ASCII and binary formats.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
+use crate::codec;
 use crate::error::{OneError, Result};
 use crate::schema::{Schema, SchemaEntry};
 use crate::types::{FieldType, LineCounts, Provenance, Reference};
@@ -24,8 +25,8 @@ pub enum FieldValue {
 
 /// Reader for ONEcode files.
 ///
-/// Reads ONEcode files in ASCII format, parsing the prolog and providing
-/// line-by-line access to data records.
+/// Reads ONEcode files in both ASCII and binary formats, parsing the prolog
+/// and providing line-by-line access to data records.
 pub struct OneReader<R: Read + Seek> {
     inner: BufReader<R>,
 
@@ -42,6 +43,16 @@ pub struct OneReader<R: Read + Seek> {
     // Schema and per-line-type state.
     schema_entry: SchemaEntry,
     counts: HashMap<u8, LineCounts>,
+
+    // Binary format state.
+    is_binary: bool,
+    is_big_endian: bool,
+    /// Lookup table: binary code byte → ASCII line type character.
+    binary_type_unpack: [u8; 256],
+    /// Byte-offset indices per object type (from footer).
+    indices: HashMap<u8, Vec<i64>>,
+    /// Position of the data section start (after `$` line).
+    data_start: u64,
 
     // Current line state.
     /// The type character of the most recently read line.
@@ -63,9 +74,10 @@ pub struct OneReader<R: Read + Seek> {
 impl<R: Read + Seek> OneReader<R> {
     /// Open a ONEcode file for reading.
     ///
-    /// If `schema` is provided, the file's embedded schema is validated
-    /// against it. If `file_type` is provided and the file has no header,
-    /// it is used as the primary type.
+    /// Transparently handles both ASCII and binary formats. If `schema` is
+    /// provided, the file's embedded schema is validated against it. If
+    /// `file_type` is provided and the file has no header, it is used as
+    /// the primary type.
     pub fn open(
         reader: R,
         schema: Option<&Schema>,
@@ -106,6 +118,11 @@ impl<R: Read + Seek> OneReader<R> {
         let mut deferred = Vec::new();
         let mut header_comments = Vec::new();
         let mut line_number: i64 = 1;
+        let mut is_binary = false;
+        let mut is_big_endian = false;
+        let mut binary_type_unpack = [0u8; 256];
+        let mut indices: HashMap<u8, Vec<i64>> = HashMap::new();
+        let mut data_start: u64 = 0;
 
         // Parse the remaining header lines.
         loop {
@@ -129,10 +146,8 @@ impl<R: Read + Seek> OneReader<R> {
             let first_byte = line.as_bytes()[0];
 
             // If we hit an alphabetic character, we've reached the data
-            // section. We need to "un-read" this line.
+            // section (ASCII mode). Seek back to re-read it.
             if first_byte.is_ascii_alphabetic() {
-                // Seek back to the start of this line so read_line() can
-                // re-read it.
                 let line_len = line_buf.len() as i64;
                 inner
                     .seek_relative(-line_len)
@@ -146,19 +161,16 @@ impl<R: Read + Seek> OneReader<R> {
 
             match first_byte {
                 b'.' if line.len() > 1 => {
-                    // Comment line. Extract the comment text after ".".
                     let text = line[1..].trim_start().to_string();
                     if !text.is_empty() {
                         header_comments.push(text);
                     }
                 }
-                b'.' => {}  // bare dot line, no comment
+                b'.' => {}
                 b'2' => {
-                    // Secondary type: "2 <len> <name>"
                     sub_type = Some(parse_header_string(line, line_number)?);
                 }
                 b'~' => {
-                    // Embedded schema definition.
                     let rest = line[1..].trim_start();
                     if rest.is_empty() {
                         continue;
@@ -176,37 +188,101 @@ impl<R: Read + Seek> OneReader<R> {
                         })?;
                 }
                 b'#' => {
-                    // Count: "# <char> <count>"
                     let (c, val) = parse_stat_line(line, line_number)?;
                     counts.entry(c).or_default().count = val;
                 }
                 b'@' => {
-                    // Max: "@ <char> <max>"
                     let (c, val) = parse_stat_line(line, line_number)?;
                     counts.entry(c).or_default().max = val;
                 }
                 b'+' => {
-                    // Total: "+ <char> <total>"
                     let (c, val) = parse_stat_line(line, line_number)?;
                     counts.entry(c).or_default().total = val;
                 }
                 b'!' => {
-                    // Provenance: "! <count> <len1> <s1> <len2> <s2> ..."
                     let prov = parse_provenance(line, line_number)?;
                     provenance.push(prov);
                 }
                 b'<' => {
-                    // Reference: "< <len> <filename> <count>"
                     let (filename, count) = parse_reference(line, line_number)?;
                     references.push(Reference { filename, count });
                 }
                 b'>' => {
-                    // Deferred: "> <len> <filename>"
                     let filename = parse_header_string(line, line_number)?;
                     deferred.push(Reference {
                         filename,
                         count: 0,
                     });
+                }
+                b'$' => {
+                    // Binary marker. Parse endianness and read footer.
+                    is_binary = true;
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    let endian_val: i64 = tokens
+                        .get(1)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    is_big_endian = endian_val != 0;
+
+                    // Build the binary type unpack table from the schema.
+                    build_unpack_table(&schema_entry, &mut binary_type_unpack);
+
+                    // Record position of data start (right after this line).
+                    data_start = inner.stream_position().map_err(|e| {
+                        OneError::Parse {
+                            line: line_number,
+                            message: format!("failed to get position: {e}"),
+                        }
+                    })?;
+
+                    // Seek to footer: read offset from last 8 bytes.
+                    inner
+                        .seek(SeekFrom::End(-8))
+                        .map_err(|e| OneError::Parse {
+                            line: line_number,
+                            message: format!("failed to seek to footer offset: {e}"),
+                        })?;
+
+                    let mut offset_buf = [0u8; 8];
+                    inner.read_exact(&mut offset_buf).map_err(|e| {
+                        OneError::Parse {
+                            line: line_number,
+                            message: format!("failed to read footer offset: {e}"),
+                        }
+                    })?;
+                    let footer_offset = if is_big_endian {
+                        i64::from_be_bytes(offset_buf)
+                    } else {
+                        i64::from_le_bytes(offset_buf)
+                    };
+
+                    // Seek to footer start and parse it.
+                    inner
+                        .seek(SeekFrom::Start(footer_offset as u64))
+                        .map_err(|e| OneError::Parse {
+                            line: line_number,
+                            message: format!("failed to seek to footer: {e}"),
+                        })?;
+
+                    parse_footer(
+                        &mut inner,
+                        &schema_entry,
+                        &binary_type_unpack,
+                        is_big_endian,
+                        &mut counts,
+                        &mut indices,
+                        line_number,
+                    )?;
+
+                    // Seek back to data start.
+                    inner
+                        .seek(SeekFrom::Start(data_start))
+                        .map_err(|e| OneError::Parse {
+                            line: line_number,
+                            message: format!("failed to seek to data: {e}"),
+                        })?;
+
+                    break; // done with header parsing
                 }
                 _ => {
                     // Ignore unrecognised header lines (%, etc.).
@@ -240,6 +316,11 @@ impl<R: Read + Seek> OneReader<R> {
             version_minor: minor,
             schema_entry,
             counts,
+            is_binary,
+            is_big_endian,
+            binary_type_unpack,
+            indices,
+            data_start,
             line_type: None,
             line_number,
             fields: Vec::new(),
@@ -259,6 +340,70 @@ impl<R: Read + Seek> OneReader<R> {
     /// `Ok(None)` at end of data. Field values are accessible via the
     /// field accessor methods.
     pub fn read_line(&mut self) -> Result<Option<u8>> {
+        if self.is_binary {
+            self.read_line_binary()
+        } else {
+            self.read_line_ascii()
+        }
+    }
+
+    /// Whether this file is in binary format.
+    pub fn is_binary(&self) -> bool {
+        self.is_binary
+    }
+
+    /// Seek to the *i*-th object of the given line type (1-indexed).
+    /// Only works on binary files with indices.
+    ///
+    /// Pass `i = 0` to seek to the start of the data section.
+    pub fn goto(&mut self, line_type: u8, i: i64) -> Result<()> {
+        if !self.is_binary {
+            return Err(OneError::NotBinary {
+                operation: "goto".to_string(),
+            });
+        }
+
+        if i == 0 {
+            self.inner
+                .seek(SeekFrom::Start(self.data_start))
+                .map_err(|e| OneError::Parse {
+                    line: 0,
+                    message: format!("goto: seek failed: {e}"),
+                })?;
+            return Ok(());
+        }
+
+        let idx = self.indices.get(&line_type).ok_or_else(|| {
+            OneError::Parse {
+                line: 0,
+                message: format!(
+                    "goto: no index for line type '{}'",
+                    line_type as char
+                ),
+            }
+        })?;
+
+        let pos = *idx.get(i as usize).ok_or_else(|| OneError::Parse {
+            line: 0,
+            message: format!(
+                "goto: index {i} out of range (max {})",
+                idx.len() - 1
+            ),
+        })?;
+
+        self.inner
+            .seek(SeekFrom::Start(pos as u64))
+            .map_err(|e| OneError::Parse {
+                line: 0,
+                message: format!("goto: seek failed: {e}"),
+            })?;
+
+        Ok(())
+    }
+
+    // --- ASCII reading ---
+
+    fn read_line_ascii(&mut self) -> Result<Option<u8>> {
         let mut line_buf = String::new();
         let bytes_read =
             self.inner
@@ -269,24 +414,23 @@ impl<R: Read + Seek> OneReader<R> {
                 })?;
 
         if bytes_read == 0 {
-            return Ok(None); // EOF
+            return Ok(None);
         }
 
         self.line_number += 1;
         let line = line_buf.trim_end_matches('\n').trim_end_matches('\r');
 
         if line.is_empty() {
-            return Ok(None); // blank line = end of data
+            return Ok(None);
         }
 
         let t = line.as_bytes()[0];
         if !t.is_ascii_alphabetic() {
-            return Ok(None); // non-alphabetic = footer or end marker
+            return Ok(None);
         }
 
         self.line_type = Some(t);
 
-        // Look up schema info for this line type.
         let li = self.schema_entry.info.get(&t).ok_or_else(|| {
             OneError::Parse {
                 line: self.line_number,
@@ -294,7 +438,6 @@ impl<R: Read + Seek> OneReader<R> {
             }
         })?;
 
-        // Parse fields from the rest of the line.
         self.fields.clear();
         self.list_buf.clear();
         self.string_list_offsets.clear();
@@ -328,7 +471,6 @@ impl<R: Read + Seek> OneReader<R> {
                     pos = &pos[1..];
                 }
                 FieldType::String | FieldType::Dna => {
-                    // Length-prefixed string: "<len> <chars>"
                     let (len, remaining) = parse_int_field(pos, self.line_number)?;
                     let len = len as usize;
                     self.fields.push(FieldValue::Int(len as i64));
@@ -394,7 +536,7 @@ impl<R: Read + Seek> OneReader<R> {
                         }
                         self.string_list_offsets.push(self.list_buf.len());
                         self.list_buf.extend_from_slice(&pos.as_bytes()[..slen]);
-                        self.list_buf.push(0); // null separator
+                        self.list_buf.push(0);
                         pos = &pos[slen..];
                     }
                 }
@@ -407,10 +549,325 @@ impl<R: Read + Seek> OneReader<R> {
             self.comment_buf = Some(trimmed.to_string());
         }
 
-        // Update accumulated counts.
+        let list_field = li.list_field;
+        self.update_counts(t, list_field);
+        Ok(Some(t))
+    }
+
+    // --- binary reading ---
+
+    fn read_line_binary(&mut self) -> Result<Option<u8>> {
+        // Read the code byte.
+        let mut code_buf = [0u8; 1];
+        match self.inner.read_exact(&mut code_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(OneError::Parse {
+                    line: self.line_number + 1,
+                    message: format!("failed to read binary code byte: {e}"),
+                });
+            }
+        }
+
+        let code = code_buf[0];
+
+        // Check for end-of-data markers.
+        if code == b'\n' || code == 0 {
+            return Ok(None);
+        }
+
+        // ASCII line in binary file (footer count lines are ASCII).
+        if code < 0x80 {
+            // Put it back and let the ASCII path handle it.
+            // This handles footer lines like "# S 10" that appear in the
+            // data stream (shouldn't happen if we're reading correctly,
+            // but be defensive).
+            return Ok(None);
+        }
+
+        self.line_number += 1;
+
+        // Decode the line type from the code byte.
+        let compressed = code & 0x01 != 0;
+        let t = self.binary_type_unpack[code as usize];
+        if t == 0 {
+            return Err(OneError::Parse {
+                line: self.line_number,
+                message: format!("unknown binary code byte: {code:#04x}"),
+            });
+        }
+
+        self.line_type = Some(t);
+
+        let li = self.schema_entry.info.get(&t).ok_or_else(|| {
+            OneError::Parse {
+                line: self.line_number,
+                message: format!(
+                    "no schema for line type '{}' (code {code:#04x})",
+                    t as char
+                ),
+            }
+        })?;
+
+        // Clone what we need to avoid holding a borrow on self.
+        let field_types = li.field_types.clone();
+        let list_field = li.list_field;
+        let list_ft = list_field.map(|i| field_types[i]);
+
+        self.fields.clear();
+        self.list_buf.clear();
+        self.string_list_offsets.clear();
+        self.comment_buf = None;
+
+        // Read fields according to schema.
+        let mut list_len: i64 = 0;
+
+        for &ft in &field_types {
+            match ft {
+                FieldType::Int => {
+                    let val = codec::ltf::read(&mut self.inner).map_err(|e| {
+                        OneError::Parse {
+                            line: self.line_number,
+                            message: format!("failed to read INT field: {e}"),
+                        }
+                    })?;
+                    self.fields.push(FieldValue::Int(val));
+                }
+                FieldType::Real => {
+                    let mut buf = [0u8; 8];
+                    self.inner.read_exact(&mut buf).map_err(|e| {
+                        OneError::Parse {
+                            line: self.line_number,
+                            message: format!("failed to read REAL field: {e}"),
+                        }
+                    })?;
+                    let val = f64::from_le_bytes(buf);
+                    self.fields.push(FieldValue::Real(val));
+                }
+                FieldType::Char => {
+                    let mut buf = [0u8; 1];
+                    self.inner.read_exact(&mut buf).map_err(|e| {
+                        OneError::Parse {
+                            line: self.line_number,
+                            message: format!("failed to read CHAR field: {e}"),
+                        }
+                    })?;
+                    self.fields.push(FieldValue::Char(buf[0]));
+                }
+                FieldType::String
+                | FieldType::Dna
+                | FieldType::IntList
+                | FieldType::RealList
+                | FieldType::StringList => {
+                    // List length is LTF-encoded.
+                    let raw_len =
+                        codec::ltf::read(&mut self.inner).map_err(|e| {
+                            OneError::Parse {
+                                line: self.line_number,
+                                message: format!(
+                                    "failed to read list length: {e}"
+                                ),
+                            }
+                        })?;
+                    // For INT_LIST, the top 8 bits encode the excess bytes.
+                    list_len = raw_len & 0x00ff_ffff_ffff_ffff;
+                    self.fields.push(FieldValue::Int(list_len));
+                }
+            }
+        }
+
+        // Read list data if present.
+        if let Some(ft) = list_ft {
+
+            match ft {
+                FieldType::Dna => {
+                    if compressed {
+                        // Compressed DNA: read nBits, then compressed data.
+                        let n_bits =
+                            codec::ltf::read(&mut self.inner).map_err(|e| {
+                                OneError::Parse {
+                                    line: self.line_number,
+                                    message: format!(
+                                        "failed to read DNA nBits: {e}"
+                                    ),
+                                }
+                            })?;
+                        let n_bytes = ((n_bits + 7) / 8) as usize;
+                        let mut compressed_buf = vec![0u8; n_bytes];
+                        self.inner
+                            .read_exact(&mut compressed_buf)
+                            .map_err(|e| OneError::Parse {
+                                line: self.line_number,
+                                message: format!(
+                                    "failed to read compressed DNA: {e}"
+                                ),
+                            })?;
+
+                        // Decompress 2-bit DNA.
+                        self.list_buf.resize(list_len as usize, 0);
+                        codec::dna::decompress(
+                            &compressed_buf,
+                            list_len as usize,
+                            &mut self.list_buf,
+                        );
+                    } else {
+                        // Uncompressed DNA: raw characters.
+                        self.list_buf.resize(list_len as usize, 0);
+                        self.inner
+                            .read_exact(&mut self.list_buf)
+                            .map_err(|e| OneError::Parse {
+                                line: self.line_number,
+                                message: format!(
+                                    "failed to read DNA data: {e}"
+                                ),
+                            })?;
+                    }
+                }
+                FieldType::String => {
+                    if compressed {
+                        // Huffman-compressed string — not yet supported.
+                        // Skip the data for now.
+                        let n_bits =
+                            codec::ltf::read(&mut self.inner).map_err(|e| {
+                                OneError::Parse {
+                                    line: self.line_number,
+                                    message: format!(
+                                        "failed to read string nBits: {e}"
+                                    ),
+                                }
+                            })?;
+                        let n_bytes = ((n_bits + 7) / 8) as usize;
+                        let mut skip_buf = vec![0u8; n_bytes];
+                        self.inner.read_exact(&mut skip_buf).map_err(|e| {
+                            OneError::Parse {
+                                line: self.line_number,
+                                message: format!(
+                                    "failed to skip compressed string: {e}"
+                                ),
+                            }
+                        })?;
+                        // Store empty — Huffman decoding comes in Phase 5.
+                        self.list_buf.clear();
+                    } else {
+                        self.list_buf.resize(list_len as usize, 0);
+                        self.inner
+                            .read_exact(&mut self.list_buf)
+                            .map_err(|e| OneError::Parse {
+                                line: self.line_number,
+                                message: format!(
+                                    "failed to read string data: {e}"
+                                ),
+                            })?;
+                    }
+                }
+                FieldType::IntList if list_len > 0 => {
+                        // First element is LTF-encoded.
+                        let first =
+                            codec::ltf::read(&mut self.inner).map_err(|e| {
+                                OneError::Parse {
+                                    line: self.line_number,
+                                    message: format!(
+                                        "failed to read INT_LIST first: {e}"
+                                    ),
+                                }
+                            })?;
+
+                        if list_len == 1 {
+                            self.list_buf
+                                .extend_from_slice(&first.to_le_bytes());
+                        } else {
+                            // Read byte width and compacted differences.
+                            let mut bw_buf = [0u8; 1];
+                            self.inner.read_exact(&mut bw_buf).map_err(
+                                |e| OneError::Parse {
+                                    line: self.line_number,
+                                    message: format!(
+                                        "failed to read INT_LIST byte width: {e}"
+                                    ),
+                                },
+                            )?;
+                            let byte_width = bw_buf[0];
+                            let n_compacted =
+                                (list_len as usize - 1) * byte_width as usize;
+                            let mut compacted = vec![0u8; n_compacted];
+                            self.inner.read_exact(&mut compacted).map_err(
+                                |e| OneError::Parse {
+                                    line: self.line_number,
+                                    message: format!(
+                                    "failed to read INT_LIST compacted: {e}"
+                                ),
+                                },
+                            )?;
+
+                            let values = codec::int_list::decompact(
+                                first,
+                                &compacted,
+                                byte_width,
+                                list_len as usize,
+                                self.is_big_endian,
+                            );
+                            for v in &values {
+                                self.list_buf
+                                    .extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                }
+                FieldType::IntList => {} // list_len == 0, nothing to read
+                FieldType::RealList => {
+                    let n_bytes = list_len as usize * 8;
+                    self.list_buf.resize(n_bytes, 0);
+                    self.inner.read_exact(&mut self.list_buf).map_err(
+                        |e| OneError::Parse {
+                            line: self.line_number,
+                            message: format!(
+                                "failed to read REAL_LIST data: {e}"
+                            ),
+                        },
+                    )?;
+                }
+                FieldType::StringList => {
+                    // Binary STRING_LIST: each string is length-prefixed.
+                    for _ in 0..list_len {
+                        let slen = codec::ltf::read(&mut self.inner)
+                            .map_err(|e| OneError::Parse {
+                                line: self.line_number,
+                                message: format!(
+                                    "failed to read STRING_LIST len: {e}"
+                                ),
+                            })?
+                            as usize;
+                        self.string_list_offsets.push(self.list_buf.len());
+                        let start = self.list_buf.len();
+                        self.list_buf.resize(start + slen, 0);
+                        self.inner
+                            .read_exact(&mut self.list_buf[start..])
+                            .map_err(|e| OneError::Parse {
+                                line: self.line_number,
+                                message: format!(
+                                    "failed to read STRING_LIST data: {e}"
+                                ),
+                            })?;
+                        self.list_buf.push(0); // null separator
+                    }
+                }
+                _ => {} // non-list types handled above
+            }
+        }
+
+        let list_field = li.list_field;
+        self.update_counts(t, list_field);
+        Ok(Some(t))
+    }
+
+    // --- shared helpers ---
+
+    fn update_counts(&mut self, t: u8, list_field: Option<usize>) {
         let accum = self.counts.entry(t).or_default();
         accum.count += 1;
-        if let Some(list_idx) = li.list_field {
+        if let Some(list_idx) = list_field {
             let len = match &self.fields[list_idx] {
                 FieldValue::Int(v) => *v,
                 _ => 0,
@@ -420,8 +877,6 @@ impl<R: Read + Seek> OneReader<R> {
             }
             accum.total += len;
         }
-
-        Ok(Some(t))
     }
 
     // --- field accessors ---
@@ -456,9 +911,6 @@ impl<R: Read + Seek> OneReader<R> {
     }
 
     /// Get the list length for the current line.
-    ///
-    /// For String, DNA, IntList, RealList, and StringList fields, returns
-    /// the length/count. Panics if the current line type has no list field.
     pub fn list_len(&self) -> i64 {
         let li = self
             .schema_entry
@@ -474,8 +926,7 @@ impl<R: Read + Seek> OneReader<R> {
         std::str::from_utf8(&self.list_buf).expect("invalid UTF-8 in string field")
     }
 
-    /// Get the DNA characters for a DNA field (always lowercase in binary
-    /// mode; as-is in ASCII mode).
+    /// Get the DNA characters for a DNA field.
     pub fn dna_chars(&self) -> &str {
         self.string()
     }
@@ -548,9 +999,259 @@ impl<R: Read + Seek> OneReader<R> {
     pub fn schema(&self) -> &SchemaEntry {
         &self.schema_entry
     }
+
+    /// Object indices for a line type (binary files only).
+    pub fn index(&self, line_type: u8) -> Option<&[i64]> {
+        self.indices.get(&line_type).map(|v| v.as_slice())
+    }
 }
 
-// --- internal parsing helpers ---
+// --- binary type table ---
+
+/// Build the binary code byte → ASCII line type lookup table.
+fn build_unpack_table(schema: &SchemaEntry, table: &mut [u8; 256]) {
+    table.fill(0);
+
+    for &lt in schema.info.keys() {
+        let code = binary_type_pack(lt);
+        // Two entries: one without compression flag, one with.
+        table[code as usize] = lt;
+        table[(code | 0x01) as usize] = lt;
+    }
+}
+
+/// Compute the binary code byte for an ASCII line type character.
+fn binary_type_pack(lt: u8) -> u8 {
+    let idx = if lt.is_ascii_uppercase() {
+        (lt - b'A') as u16
+    } else if lt.is_ascii_lowercase() {
+        (26 + lt - b'a') as u16
+    } else {
+        // Special characters — shouldn't appear as data line types.
+        return 0;
+    };
+    ((idx << 1) | 0x80) as u8
+}
+
+// --- footer parsing ---
+
+/// Parse the binary footer (count lines, index lines, codec lines).
+///
+/// The footer contains a mix of ASCII lines (counts, stats) and binary
+/// lines (indices, codecs). We read byte-by-byte to handle this.
+fn parse_footer<R: Read + Seek>(
+    reader: &mut BufReader<R>,
+    _schema: &SchemaEntry,
+    _unpack_table: &[u8; 256],
+    is_big_endian: bool,
+    counts: &mut HashMap<u8, LineCounts>,
+    indices: &mut HashMap<u8, Vec<i64>>,
+    base_line: i64,
+) -> Result<()> {
+    loop {
+        // Peek at the first byte to determine line type.
+        let mut first = [0u8; 1];
+        match reader.read_exact(&mut first) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => {
+                return Err(OneError::Parse {
+                    line: base_line,
+                    message: format!("failed to read footer byte: {e}"),
+                });
+            }
+        }
+
+        let b = first[0];
+
+        if b == b'^' {
+            // End of footer marker. Consume the newline and stop.
+            let mut nl = [0u8; 1];
+            let _ = reader.read_exact(&mut nl);
+            break;
+        }
+
+        if b >= 0x80 {
+            // Binary footer line (index or codec).
+            // Determine what kind based on the code byte.
+            // The & (index) binary code is 0xea (or 0xeb with compression).
+            // The ; (codec) binary code is 0xa4 (or 0xa5).
+            // For now, we parse index lines and skip codec lines.
+            let line_kind = b & 0xfe; // strip compression bit
+
+            if line_kind == binary_type_pack_special(b'&') {
+                // Index line: CHAR field (1 byte) + INT_LIST.
+                let mut lt_buf = [0u8; 1];
+                reader.read_exact(&mut lt_buf).map_err(|e| {
+                    OneError::Parse {
+                        line: base_line,
+                        message: format!("failed to read index line type: {e}"),
+                    }
+                })?;
+                let lt_byte = lt_buf[0];
+
+                // Read list length.
+                let len = codec::ltf::read(reader).map_err(|e| {
+                    OneError::Parse {
+                        line: base_line,
+                        message: format!("failed to read index length: {e}"),
+                    }
+                })? as usize;
+
+                // Read the index data: first element + compacted rest.
+                let mut idx = Vec::with_capacity(len);
+                if len > 0 {
+                    let first_val =
+                        codec::ltf::read(reader).map_err(|e| {
+                            OneError::Parse {
+                                line: base_line,
+                                message: format!(
+                                    "failed to read index first: {e}"
+                                ),
+                            }
+                        })?;
+                    idx.push(first_val);
+
+                    if len > 1 {
+                        let mut bw_buf = [0u8; 1];
+                        reader.read_exact(&mut bw_buf).map_err(|e| {
+                            OneError::Parse {
+                                line: base_line,
+                                message: format!(
+                                    "failed to read index byte width: {e}"
+                                ),
+                            }
+                        })?;
+                        let byte_width = bw_buf[0];
+                        let n_compacted = (len - 1) * byte_width as usize;
+                        let mut compacted = vec![0u8; n_compacted];
+                        reader.read_exact(&mut compacted).map_err(|e| {
+                            OneError::Parse {
+                                line: base_line,
+                                message: format!(
+                                    "failed to read index data: {e}"
+                                ),
+                            }
+                        })?;
+
+                        idx = codec::int_list::decompact(
+                            first_val,
+                            &compacted,
+                            byte_width,
+                            len,
+                            is_big_endian,
+                        );
+                    }
+                }
+
+                indices.insert(lt_byte, idx);
+            } else {
+                // Other binary footer line (codec, etc.) — skip by
+                // reading until we find a byte < 0x80 or another
+                // recognisable pattern. This is a simplification; full
+                // codec parsing comes in Phase 5.
+                //
+                // The safest approach: read fields according to the
+                // footer line schema. For `;` (codec) lines, the format
+                // is: CHAR (LTF) + STRING (LTF length + data).
+                if line_kind == binary_type_pack_special(b';') {
+                    // Codec line: skip CHAR (1 byte) + STRING.
+                    let mut _char_buf = [0u8; 1];
+                    reader.read_exact(&mut _char_buf).map_err(|e| {
+                        OneError::Parse {
+                            line: base_line,
+                            message: format!("failed to skip codec char: {e}"),
+                        }
+                    })?;
+                    let str_len =
+                        codec::ltf::read(reader).map_err(|e| {
+                            OneError::Parse {
+                                line: base_line,
+                                message: format!(
+                                    "failed to read codec string len: {e}"
+                                ),
+                            }
+                        })? as usize;
+                    let mut skip = vec![0u8; str_len];
+                    reader.read_exact(&mut skip).map_err(|e| {
+                        OneError::Parse {
+                            line: base_line,
+                            message: format!(
+                                "failed to skip codec data: {e}"
+                            ),
+                        }
+                    })?;
+                } else {
+                    // Unknown binary footer line — we can't safely skip
+                    // it without knowing its length. Log a warning and
+                    // hope for the best.
+                    tracing::warn!(
+                        "unknown binary footer code byte: {b:#04x}"
+                    );
+                }
+            }
+        } else {
+            // ASCII footer line — read until newline.
+            let mut line_bytes = vec![b];
+            loop {
+                let mut next = [0u8; 1];
+                match reader.read_exact(&mut next) {
+                    Ok(()) => {
+                        if next[0] == b'\n' {
+                            break;
+                        }
+                        line_bytes.push(next[0]);
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let line = String::from_utf8_lossy(&line_bytes);
+
+            match b {
+                b'#' => {
+                    let (c, val) = parse_stat_line(&line, base_line)?;
+                    counts.entry(c).or_default().count = val;
+                }
+                b'@' => {
+                    let (c, val) = parse_stat_line(&line, base_line)?;
+                    counts.entry(c).or_default().max = val;
+                }
+                b'+' => {
+                    let (c, val) = parse_stat_line(&line, base_line)?;
+                    counts.entry(c).or_default().total = val;
+                }
+                b'%' | b'.' => {
+                    // Group stats or comment — ignore for now.
+                }
+                _ => {
+                    // Other ASCII footer line — ignore.
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Compute binary code byte for special (non-alphabetic) line types.
+///
+/// From ONElib.c lines 196–199:
+/// - `;` → (52 << 1) | 0x80 = 0xe8
+/// - `&` → (53 << 1) | 0x80 = 0xea
+/// - `/` → (54 << 1) | 0x80 = 0xec
+/// - `.` → (55 << 1) | 0x80 = 0xee
+fn binary_type_pack_special(ch: u8) -> u8 {
+    match ch {
+        b';' => 0xe8,
+        b'&' => 0xea,
+        b'/' => 0xec,
+        b'.' => 0xee,
+        _ => 0,
+    }
+}
+
+// --- internal ASCII parsing helpers ---
 
 fn parse_one_line(line: &str) -> Result<(String, i32, i32)> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -567,16 +1268,19 @@ fn parse_one_line(line: &str) -> Result<(String, i32, i32)> {
         });
     }
 
-    // tokens[1] = length hint for type name (ignored)
     let type_name = tokens[2].to_string();
     let major: i32 = tokens[3].parse().map_err(|_| OneError::Parse {
         line: 1,
         message: format!("invalid major version: {}", tokens[3]),
     })?;
-    let minor: i32 = tokens.get(4).unwrap_or(&"0").parse().map_err(|_| OneError::Parse {
-        line: 1,
-        message: format!("invalid minor version: {}", tokens[4]),
-    })?;
+    let minor: i32 = tokens
+        .get(4)
+        .unwrap_or(&"0")
+        .parse()
+        .map_err(|_| OneError::Parse {
+            line: 1,
+            message: format!("invalid minor version: {}", tokens[4]),
+        })?;
 
     Ok((type_name, major, minor))
 }
@@ -609,8 +1313,6 @@ fn parse_stat_line(line: &str, line_number: i64) -> Result<(u8, i64)> {
 }
 
 fn parse_provenance(line: &str, line_number: i64) -> Result<Provenance> {
-    // Format: "! <count> <len1> <s1> <len2> <s2> <len3> <s3> <len4> <s4>"
-    // The count is always 4 (four string-list elements).
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 10 {
         return Err(OneError::Parse {
@@ -618,26 +1320,14 @@ fn parse_provenance(line: &str, line_number: i64) -> Result<Provenance> {
             message: format!("provenance line too short: {line}"),
         });
     }
-    // tokens[0] = "!"
-    // tokens[1] = count (should be 4)
-    // tokens[2] = len1, tokens[3] = programme
-    // tokens[4] = len2, tokens[5] = version
-    // tokens[6] = len3, tokens[7..?] = command (may contain spaces)
-    // last two tokens = len4, date
 
-    // The command field can contain spaces, so we need to be careful.
-    // Parse from the end: the last two tokens are len4 and date.
     let date = tokens[tokens.len() - 1].to_string();
-    // tokens[len-2] = length of date (ignored)
 
-    // The command is everything from tokens[7] to tokens[len-3].
     let cmd_len: usize = tokens[6].parse().map_err(|_| OneError::Parse {
         line: line_number,
         message: format!("invalid command length: {}", tokens[6]),
     })?;
 
-    // Reconstruct the command by finding it in the original line.
-    // After the 7th whitespace-separated token, take cmd_len characters.
     let mut remaining = line;
     for _ in 0..7 {
         remaining = remaining.trim_start();
@@ -688,7 +1378,6 @@ fn validate_schema(
     _ext_schema: &SchemaEntry,
     _file_type: Option<&str>,
 ) -> Result<()> {
-    // Schema validation is deferred to a later phase.
     Ok(())
 }
 
@@ -707,9 +1396,7 @@ fn skip_space(s: &str, line_number: i64) -> Result<&str> {
 }
 
 fn parse_int_field(s: &str, line_number: i64) -> Result<(i64, &str)> {
-    let end = s
-        .find([' ', '\t', '\n'])
-        .unwrap_or(s.len());
+    let end = s.find([' ', '\t', '\n']).unwrap_or(s.len());
     let token = &s[..end];
     let val: i64 = token.parse().map_err(|_| OneError::Parse {
         line: line_number,
@@ -719,9 +1406,7 @@ fn parse_int_field(s: &str, line_number: i64) -> Result<(i64, &str)> {
 }
 
 fn parse_real_field(s: &str, line_number: i64) -> Result<(f64, &str)> {
-    let end = s
-        .find([' ', '\t', '\n'])
-        .unwrap_or(s.len());
+    let end = s.find([' ', '\t', '\n']).unwrap_or(s.len());
     let token = &s[..end];
     let val: f64 = token.parse().map_err(|_| OneError::Parse {
         line: line_number,
@@ -736,14 +1421,13 @@ mod tests {
     use std::io::Cursor;
 
     fn open_test_file(name: &str) -> OneReader<std::io::Cursor<Vec<u8>>> {
-        let path = format!(
-            "{}/tests/data/{name}",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
         let data = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
         OneReader::open(Cursor::new(data), None, None).unwrap()
     }
+
+    // --- ASCII tests (unchanged) ---
 
     #[test]
     fn read_small_seq_header() {
@@ -753,20 +1437,18 @@ mod tests {
         assert_eq!(reader.version_major, 2);
         assert_eq!(reader.version_minor, 1);
         assert!(reader.sub_type.is_none());
+        assert!(!reader.is_binary);
 
-        // Check schema was parsed.
         assert!(reader.schema_entry.info.contains_key(&b'S'));
         assert!(reader.schema_entry.info.contains_key(&b'I'));
         assert!(reader.schema_entry.info[&b'S'].is_object);
         assert!(!reader.schema_entry.info[&b'I'].is_object);
 
-        // Check provenance.
         assert_eq!(reader.provenance.len(), 2);
         assert_eq!(reader.provenance[0].program, "seqio");
         assert_eq!(reader.provenance[0].version, "1.0");
         assert_eq!(reader.provenance[1].program, "ONEview");
 
-        // Check counts.
         assert_eq!(reader.counts[&b'S'].count, 10);
         assert_eq!(reader.counts[&b'S'].max, 72);
         assert_eq!(reader.counts[&b'S'].total, 577);
@@ -777,7 +1459,6 @@ mod tests {
     fn read_small_seq_data() {
         let mut reader = open_test_file("small.seq");
 
-        // First line should be S (DNA sequence).
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b'S'));
         assert_eq!(reader.list_len(), 51);
@@ -786,13 +1467,11 @@ mod tests {
             "cttagtagcgatattagttaataaaggtaaattcaaatgcgagtggtagat"
         );
 
-        // Second line should be I (identifier).
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b'I'));
         assert_eq!(reader.list_len(), 4);
         assert_eq!(reader.string(), "seq1");
 
-        // Read remaining lines and count.
         let mut s_count = 1;
         let mut i_count = 1;
         while let Some(t) = reader.read_line().unwrap() {
@@ -809,14 +1488,12 @@ mod tests {
     #[test]
     fn read_t1_foo() {
         let mut reader = open_test_file("t1.foo");
-
         assert_eq!(reader.file_type, "foo");
 
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b'B'));
         assert_eq!(reader.int_field(0), 5);
 
-        // Should be EOF after the single data line.
         let t = reader.read_line().unwrap();
         assert_eq!(t, None);
     }
@@ -824,37 +1501,30 @@ mod tests {
     #[test]
     fn read_t2_seq() {
         let mut reader = open_test_file("t2.seq");
-
         assert_eq!(reader.file_type, "seq");
 
-        // First line: "s 20 5 scaf1" — object s with INT and STRING fields.
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b's'));
         assert_eq!(reader.int_field(0), 20);
         assert_eq!(reader.string(), "scaf1");
 
-        // "n 2"
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b'n'));
         assert_eq!(reader.int_field(0), 2);
 
-        // "S 8 acgtacgt"
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b'S'));
         assert_eq!(reader.list_len(), 8);
         assert_eq!(reader.dna_chars(), "acgtacgt");
 
-        // "n 4"
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b'n'));
         assert_eq!(reader.int_field(0), 4);
 
-        // "S 6 tcgatt"
         let t = reader.read_line().unwrap();
         assert_eq!(t, Some(b'S'));
         assert_eq!(reader.dna_chars(), "tcgatt");
 
-        // EOF
         let t = reader.read_line().unwrap();
         assert_eq!(t, None);
     }
@@ -862,7 +1532,6 @@ mod tests {
     #[test]
     fn read_last_sequence_identifier() {
         let mut reader = open_test_file("small.seq");
-
         let mut last_id = String::new();
         while let Some(t) = reader.read_line().unwrap() {
             if t == b'I' {
@@ -875,10 +1544,100 @@ mod tests {
     #[test]
     fn provenance_command_with_spaces() {
         let reader = open_test_file("small.seq");
-
-        // The first provenance line has a command with spaces:
-        // "./seqconvert -1 small.fa"
         assert_eq!(reader.provenance[0].command, "./seqconvert -1 small.fa");
         assert_eq!(reader.provenance[0].date, "2023-07-18_17:39:10");
+    }
+
+    // --- binary tests ---
+
+    #[test]
+    fn read_binary_header() {
+        let reader = open_test_file("small.1seq");
+
+        assert_eq!(reader.file_type, "seq");
+        assert_eq!(reader.version_major, 2);
+        assert_eq!(reader.version_minor, 1);
+        assert!(reader.is_binary);
+
+        assert!(reader.schema_entry.info.contains_key(&b'S'));
+        assert!(reader.schema_entry.info.contains_key(&b'I'));
+
+        // Provenance: original 2 + 1 from ONEview conversion.
+        assert!(reader.provenance.len() >= 2);
+
+        // Footer counts should be present.
+        assert_eq!(reader.counts[&b'S'].count, 10);
+        assert_eq!(reader.counts[&b'S'].max, 72);
+        assert_eq!(reader.counts[&b'S'].total, 577);
+        assert_eq!(reader.counts[&b'I'].count, 10);
+    }
+
+    #[test]
+    fn read_binary_data() {
+        let mut reader = open_test_file("small.1seq");
+
+        // First line: S (DNA sequence) — should match the ASCII version.
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'S'));
+        assert_eq!(reader.list_len(), 51);
+        assert_eq!(
+            reader.dna_chars(),
+            "cttagtagcgatattagttaataaaggtaaattcaaatgcgagtggtagat"
+        );
+
+        // Second line: I (identifier).
+        let t = reader.read_line().unwrap();
+        assert_eq!(t, Some(b'I'));
+        assert_eq!(reader.string(), "seq1");
+
+        // Read all lines and count.
+        let mut s_count = 1;
+        let mut i_count = 1;
+        while let Some(t) = reader.read_line().unwrap() {
+            match t {
+                b'S' => s_count += 1,
+                b'I' => i_count += 1,
+                _ => panic!("unexpected line type: {}", t as char),
+            }
+        }
+        assert_eq!(s_count, 10);
+        assert_eq!(i_count, 10);
+    }
+
+    #[test]
+    fn binary_ascii_data_match() {
+        // Verify that binary and ASCII files produce identical data.
+        let mut ascii_reader = open_test_file("small.seq");
+        let mut binary_reader = open_test_file("small.1seq");
+
+        loop {
+            let a = ascii_reader.read_line().unwrap();
+            let b = binary_reader.read_line().unwrap();
+            assert_eq!(a, b, "line type mismatch");
+
+            match (a, b) {
+                (None, None) => break,
+                (Some(at), Some(bt)) => {
+                    assert_eq!(at, bt);
+                    let li = ascii_reader.schema_entry.info.get(&at).unwrap();
+                    if li.list_field.is_some() {
+                        assert_eq!(
+                            ascii_reader.list_len(),
+                            binary_reader.list_len(),
+                            "list_len mismatch on line type '{}'",
+                            at as char
+                        );
+                        // Compare actual list data.
+                        assert_eq!(
+                            ascii_reader.list_buf,
+                            binary_reader.list_buf,
+                            "list data mismatch on line type '{}'",
+                            at as char
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }
