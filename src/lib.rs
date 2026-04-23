@@ -7,4 +7,6 @@
 
 pub mod codec;
 pub mod error;
+pub mod reader;
+pub mod schema;
 pub mod types;
