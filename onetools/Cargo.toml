@@ -1,0 +1,18 @@
+[package]
+name = "onetools"
+version = "0.1.0-pre.0"
+edition = "2024"
+description = "CLI tools for the ONEcode file format"
+license = "BSD-3-Clause"
+readme = "../README.md"
+repository = "https://github.com/wjv/onelib"
+authors = ["Johann Visagie <johann@visagie.za.net>"]
+publish = false
+
+[dependencies]
+onelib = { path = "../onelib" }
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap-verbosity-flag = { version = "3.0", default-features = false, features = ["tracing"] }

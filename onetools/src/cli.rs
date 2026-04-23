@@ -1,0 +1,54 @@
+use clap::{Parser, Subcommand};
+use clap::builder::styling;
+use clap_verbosity_flag::Verbosity;
+
+use crate::cmd;
+
+const STYLES: styling::Styles = styling::Styles::styled()
+    .header(styling::AnsiColor::Yellow.on_default().bold())
+    .usage(styling::AnsiColor::Yellow.on_default().bold())
+    .literal(styling::AnsiColor::Cyan.on_default().bold())
+    .placeholder(styling::AnsiColor::Green.on_default())
+    .error(styling::AnsiColor::Red.on_default().bold());
+
+/// CLI tools for the ONEcode file format.
+#[derive(Debug, Parser)]
+#[command(name = "onetools", version, styles = STYLES)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+
+    #[command(flatten)]
+    pub verbose: Verbosity,
+
+    /// Colour output: always, auto, or never.
+    #[arg(long = "colour", alias = "color", global = true, default_value = "auto")]
+    pub colour: ColourChoice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum ColourChoice {
+    Always,
+    #[default]
+    Auto,
+    Never,
+}
+
+impl ColourChoice {
+    /// Resolve to a boolean, checking whether stderr is a terminal.
+    pub fn use_colour(self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Validate a ONEcode file and print summary statistics.
+    Stat(cmd::stat::StatArgs),
+    /// Convert between ASCII and binary ONEcode formats.
+    View(cmd::view::ViewArgs),
+}
