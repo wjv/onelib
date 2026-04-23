@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 use crate::codec;
+use crate::codec::huffman::HuffmanCodec;
 use crate::error::{OneError, Result};
 use crate::schema::{Schema, SchemaEntry};
 use crate::types::{FieldType, LineCounts, Provenance, Reference};
@@ -51,6 +52,8 @@ pub struct OneReader<R: Read + Seek> {
     binary_type_unpack: [u8; 256],
     /// Byte-offset indices per object type (from footer).
     indices: HashMap<u8, Vec<i64>>,
+    /// Huffman codecs per line type (from footer `;` lines).
+    codecs: HashMap<u8, HuffmanCodec>,
     /// Position of the data section start (after `$` line).
     data_start: u64,
 
@@ -122,6 +125,7 @@ impl<R: Read + Seek> OneReader<R> {
         let mut is_big_endian = false;
         let mut binary_type_unpack = [0u8; 256];
         let mut indices: HashMap<u8, Vec<i64>> = HashMap::new();
+        let mut codecs: HashMap<u8, HuffmanCodec> = HashMap::new();
         let mut data_start: u64 = 0;
 
         // Parse the remaining header lines.
@@ -266,11 +270,10 @@ impl<R: Read + Seek> OneReader<R> {
 
                     parse_footer(
                         &mut inner,
-                        &schema_entry,
-                        &binary_type_unpack,
                         is_big_endian,
                         &mut counts,
                         &mut indices,
+                        &mut codecs,
                         line_number,
                     )?;
 
@@ -320,6 +323,7 @@ impl<R: Read + Seek> OneReader<R> {
             is_big_endian,
             binary_type_unpack,
             indices,
+            codecs,
             data_start,
             line_type: None,
             line_number,
@@ -728,8 +732,6 @@ impl<R: Read + Seek> OneReader<R> {
                 }
                 FieldType::String => {
                     if compressed {
-                        // Huffman-compressed string — not yet supported.
-                        // Skip the data for now.
                         let n_bits =
                             codec::ltf::read(&mut self.inner).map_err(|e| {
                                 OneError::Parse {
@@ -738,19 +740,36 @@ impl<R: Read + Seek> OneReader<R> {
                                         "failed to read string nBits: {e}"
                                     ),
                                 }
-                            })?;
-                        let n_bytes = ((n_bits + 7) / 8) as usize;
-                        let mut skip_buf = vec![0u8; n_bytes];
-                        self.inner.read_exact(&mut skip_buf).map_err(|e| {
-                            OneError::Parse {
+                            })? as usize;
+                        let n_bytes = n_bits.div_ceil(8);
+                        let mut compressed_buf = vec![0u8; n_bytes];
+                        self.inner
+                            .read_exact(&mut compressed_buf)
+                            .map_err(|e| OneError::Parse {
                                 line: self.line_number,
                                 message: format!(
-                                    "failed to skip compressed string: {e}"
+                                    "failed to read compressed string: {e}"
                                 ),
-                            }
-                        })?;
-                        // Store empty — Huffman decoding comes in Phase 5.
-                        self.list_buf.clear();
+                            })?;
+
+                        if n_bits == list_len as usize * 8 {
+                            // Uncompressed fallback (nBits == len * 8).
+                            self.list_buf
+                                .extend_from_slice(&compressed_buf);
+                        } else if let Some(hc) = self.codecs.get(&t) {
+                            self.list_buf.resize(list_len as usize, 0);
+                            hc.decode(
+                                n_bits,
+                                &compressed_buf,
+                                &mut self.list_buf,
+                            );
+                        } else {
+                            return Err(OneError::Codec(format!(
+                                "compressed string on line type '{}' \
+                                 but no codec in footer",
+                                t as char
+                            )));
+                        }
                     } else {
                         self.list_buf.resize(list_len as usize, 0);
                         self.inner
@@ -1041,11 +1060,10 @@ fn binary_type_pack(lt: u8) -> u8 {
 /// lines (indices, codecs). We read byte-by-byte to handle this.
 fn parse_footer<R: Read + Seek>(
     reader: &mut BufReader<R>,
-    _schema: &SchemaEntry,
-    _unpack_table: &[u8; 256],
     is_big_endian: bool,
     counts: &mut HashMap<u8, LineCounts>,
     indices: &mut HashMap<u8, Vec<i64>>,
+    codecs: &mut HashMap<u8, HuffmanCodec>,
     base_line: i64,
 ) -> Result<()> {
     loop {
@@ -1145,50 +1163,43 @@ fn parse_footer<R: Read + Seek>(
                 }
 
                 indices.insert(lt_byte, idx);
-            } else {
-                // Other binary footer line (codec, etc.) — skip by
-                // reading until we find a byte < 0x80 or another
-                // recognisable pattern. This is a simplification; full
-                // codec parsing comes in Phase 5.
-                //
-                // The safest approach: read fields according to the
-                // footer line schema. For `;` (codec) lines, the format
-                // is: CHAR (LTF) + STRING (LTF length + data).
-                if line_kind == binary_type_pack_special(b';') {
-                    // Codec line: skip CHAR (1 byte) + STRING.
-                    let mut _char_buf = [0u8; 1];
-                    reader.read_exact(&mut _char_buf).map_err(|e| {
-                        OneError::Parse {
-                            line: base_line,
-                            message: format!("failed to skip codec char: {e}"),
-                        }
-                    })?;
-                    let str_len =
-                        codec::ltf::read(reader).map_err(|e| {
-                            OneError::Parse {
-                                line: base_line,
-                                message: format!(
-                                    "failed to read codec string len: {e}"
-                                ),
-                            }
-                        })? as usize;
-                    let mut skip = vec![0u8; str_len];
-                    reader.read_exact(&mut skip).map_err(|e| {
+            } else if line_kind == binary_type_pack_special(b';') {
+                // Codec line: CHAR (line type) + STRING (serialised codec).
+                let mut lt_buf = [0u8; 1];
+                reader.read_exact(&mut lt_buf).map_err(|e| {
+                    OneError::Parse {
+                        line: base_line,
+                        message: format!("failed to read codec line type: {e}"),
+                    }
+                })?;
+                let lt_byte = lt_buf[0];
+
+                let str_len =
+                    codec::ltf::read(reader).map_err(|e| {
                         OneError::Parse {
                             line: base_line,
                             message: format!(
-                                "failed to skip codec data: {e}"
+                                "failed to read codec string len: {e}"
                             ),
                         }
-                    })?;
-                } else {
-                    // Unknown binary footer line — we can't safely skip
-                    // it without knowing its length. Log a warning and
-                    // hope for the best.
-                    tracing::warn!(
-                        "unknown binary footer code byte: {b:#04x}"
-                    );
-                }
+                    })? as usize;
+                let mut codec_data = vec![0u8; str_len];
+                reader.read_exact(&mut codec_data).map_err(|e| {
+                    OneError::Parse {
+                        line: base_line,
+                        message: format!(
+                            "failed to read codec data: {e}"
+                        ),
+                    }
+                })?;
+
+                let hc = HuffmanCodec::deserialise(&codec_data);
+                codecs.insert(lt_byte, hc);
+            } else {
+                // Unknown binary footer line — log a warning.
+                tracing::warn!(
+                    "unknown binary footer code byte: {b:#04x}"
+                );
             }
         } else {
             // ASCII footer line — read until newline.

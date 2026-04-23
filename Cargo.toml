@@ -1,6 +1,6 @@
 [package]
 name = "onecode"
-version = "0.1.0-pre.3"
+version = "0.1.0-pre.4"
 edition = "2024"
 description = "Rust implementation of the ONEcode file format"
 license = "BSD-3-Clause"
