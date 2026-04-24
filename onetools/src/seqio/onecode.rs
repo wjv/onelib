@@ -98,18 +98,17 @@ pub struct OneCodeWriter<W: Write + Seek> {
 }
 
 impl<W: Write + Seek> OneCodeWriter<W> {
-    pub fn new(writer: W, binary: bool, _provenance: Option<Provenance>) -> Result<Self> {
+    pub fn new(writer: W, binary: bool, provenance: Option<Provenance>) -> Result<Self> {
         let schema = seq_schema();
         let entry = schema
             .entries
             .first()
             .expect("built-in seq schema must have an entry");
 
-        // TODO: OneWriter::new() writes the prolog eagerly, so provenance
-        // added afterwards won't appear.  Once deferred prolog writing
-        // lands in onelib, we can use add_provenance() here.
-
-        let inner = OneWriter::new(writer, entry, None, binary)?;
+        let mut inner = OneWriter::new(writer, entry, None, binary)?;
+        if let Some(prov) = provenance {
+            inner.add_provenance(prov)?;
+        }
         Ok(Self {
             inner: Some(inner),
         })

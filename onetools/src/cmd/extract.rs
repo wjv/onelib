@@ -42,6 +42,14 @@ pub struct ExtractArgs {
     #[arg(long = "fa", group = "out_format")]
     pub fasta: bool,
 
+    /// Output as FASTQ.
+    #[arg(long = "fq", group = "out_format")]
+    pub fastq: bool,
+
+    /// Output as BAM (unmapped).
+    #[arg(long = "bam", group = "out_format")]
+    pub bam: bool,
+
     /// Output as ONEcode.
     #[arg(long = "one", group = "out_format")]
     pub onecode: bool,
@@ -107,7 +115,8 @@ pub fn run(args: &ExtractArgs, _use_colour: bool) -> Result<()> {
 
     let out_format = seqio::resolve_output_format(
         args.fasta,
-        false,
+        args.fastq,
+        args.bam,
         args.onecode,
         args.output.as_deref(),
     )?;
@@ -131,7 +140,16 @@ pub fn run(args: &ExtractArgs, _use_colour: bool) -> Result<()> {
             )?;
         }
         _ => {
-            let mut writer = seqio::open_fasta_writer(args.output.as_deref())?;
+            let mut writer = match out_format {
+                Format::Fasta | Format::FastaGz => {
+                    seqio::open_fasta_writer(args.output.as_deref())?
+                }
+                Format::Fastq | Format::FastqGz => {
+                    seqio::open_fastq_writer(args.output.as_deref())?
+                }
+                Format::Bam => seqio::open_bam_writer(args.output.as_deref())?,
+                Format::OneCode => unreachable!(),
+            };
             extract_records(
                 reader.as_mut(),
                 writer.as_mut(),

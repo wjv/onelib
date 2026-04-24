@@ -209,13 +209,14 @@ pub fn open_reader_with_format(path: &Path, format: Format) -> Result<Box<dyn Se
 pub fn resolve_output_format(
     fa: bool,
     fq: bool,
+    bam: bool,
     one: bool,
     output: Option<&Path>,
 ) -> Result<Format> {
-    let count = fa as u8 + fq as u8 + one as u8;
+    let count = fa as u8 + fq as u8 + bam as u8 + one as u8;
     if count > 1 {
         return Err(OnetoolsError::Usage(
-            "specify at most one of --fa, --fq, --one".to_string(),
+            "specify at most one of --fa, --fq, --bam, --one".to_string(),
         ));
     }
 
@@ -224,6 +225,9 @@ pub fn resolve_output_format(
     }
     if fq {
         return Ok(Format::Fastq);
+    }
+    if bam {
+        return Ok(Format::Bam);
     }
     if one {
         return Ok(Format::OneCode);
@@ -235,10 +239,16 @@ pub fn resolve_output_format(
     }
 
     Err(OnetoolsError::Usage(
-        "cannot determine output format: specify --fa, --fq, or --one, \
+        "cannot determine output format: specify --fa, --fq, --bam, or --one, \
          or use -o with a recognised extension"
             .to_string(),
     ))
+}
+
+/// Open a BAM sequence writer (unmapped records).
+pub fn open_bam_writer(path: Option<&Path>) -> Result<Box<dyn SeqWriter>> {
+    let writer = open_output_writer(path)?;
+    Ok(Box::new(bam::BamWriter::new(writer)?))
 }
 
 /// Open a FASTA sequence writer.

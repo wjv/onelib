@@ -28,6 +28,10 @@ pub struct ConvertArgs {
     #[arg(long = "fq", group = "out_format")]
     pub fastq: bool,
 
+    /// Output as BAM (unmapped).
+    #[arg(long = "bam", group = "out_format")]
+    pub bam: bool,
+
     /// Output as ONEcode.
     #[arg(long = "one", group = "out_format")]
     pub onecode: bool,
@@ -38,6 +42,7 @@ pub fn run(args: &ConvertArgs, _use_colour: bool) -> Result<()> {
     let out_format = seqio::resolve_output_format(
         args.fasta,
         args.fastq,
+        args.bam,
         args.onecode,
         args.output.as_deref(),
     )?;
@@ -66,9 +71,11 @@ pub fn run(args: &ConvertArgs, _use_colour: bool) -> Result<()> {
             out.finish()?;
         }
         Format::Bam => {
-            return Err(OnetoolsError::UnsupportedFormat(
-                "BAM writing is not supported".to_string(),
-            ));
+            let mut out = seqio::open_bam_writer(args.output.as_deref())?;
+            for input in &args.files {
+                stream_records(input, out.as_mut(), &mut count, &mut total_bases)?;
+            }
+            out.finish()?;
         }
     }
 
@@ -82,23 +89,12 @@ pub fn run(args: &ConvertArgs, _use_colour: bool) -> Result<()> {
 
 /// Convert input files to ONEcode, handling the seekable-writer requirement.
 ///
-/// Known limitations:
-/// - Provenance is not written.  OneWriter::new() writes the prolog
-///   eagerly, before we can add provenance records.  Fix: implement
-///   deferred prolog writing in onelib.
-/// - Header counts are zero.  The prolog (including the `#` / `+` / `%`
-///   count lines) is written before any data, so all counts are zero.
-///   The C library handles this by seeking back to update counts on
-///   close, which our writer also does for binary files but not for
-///   ASCII.  Fix: same deferred-prolog change, or add a post-write
-///   seek-and-patch for ASCII.
-/// - Stdout output buffers the entire file in memory.  ONEcode requires
-///   a seekable writer, so stdout output goes through a Cursor.  This
-///   is fine for moderate-sized files but will not scale to very large
-///   datasets.
+/// Stdout output buffers the entire file in memory since ONEcode requires
+/// a seekable writer. This is fine for moderate-sized files but will not
+/// scale to very large datasets.
 fn convert_to_onecode(
     args: &ConvertArgs,
-    _prov: onelib::types::Provenance,
+    prov: onelib::types::Provenance,
     count: &mut u64,
     total_bases: &mut u64,
 ) -> Result<()> {
@@ -110,7 +106,7 @@ fn convert_to_onecode(
                 source: e,
             })?;
         let writer = std::io::BufWriter::new(file);
-        let mut out = OneCodeWriter::new(writer, args.binary, None)?;
+        let mut out = OneCodeWriter::new(writer, true, Some(prov))?;
         for input in &args.files {
             stream_records(input, &mut out, count, total_bases)?;
         }
@@ -118,7 +114,7 @@ fn convert_to_onecode(
     } else {
         // Stdout — buffer in a Cursor, then flush to stdout.
         let cursor = Cursor::new(Vec::new());
-        let mut out = OneCodeWriter::new(cursor, args.binary, None)?;
+        let mut out = OneCodeWriter::new(cursor, true, Some(prov))?;
         for input in &args.files {
             stream_records(input, &mut out, count, total_bases)?;
         }
@@ -154,7 +150,7 @@ fn build_command_string(args: &ConvertArgs, out_format: Format) -> String {
             Format::Fasta | Format::FastaGz => " --fa",
             Format::Fastq | Format::FastqGz => " --fq",
             Format::OneCode => " --one",
-            Format::Bam => "",
+            Format::Bam => " --bam",
         },
         args.output
             .as_ref()

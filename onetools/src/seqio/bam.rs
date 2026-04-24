@@ -1,9 +1,14 @@
 use std::fs::File;
+use std::io::Write;
 
 use noodles::bam;
 use noodles::bgzf;
+use noodles::sam;
+use noodles::sam::alignment::io::Write as AlnWrite;
+use noodles::sam::alignment::record::Flags;
+use noodles::sam::alignment::record_buf::{QualityScores, RecordBuf, Sequence};
 
-use super::{Format, SeqReader, SeqRecord};
+use super::{Format, SeqReader, SeqRecord, SeqWriter};
 use crate::error::Result;
 
 /// BAM sequence reader wrapping noodles.
@@ -72,6 +77,58 @@ impl SeqReader for BamReader {
 
     fn format(&self) -> Format {
         Format::Bam
+    }
+}
+
+/// BAM sequence writer wrapping noodles.
+///
+/// Writes unmapped BAM records from `SeqRecord` values. Quality scores
+/// are converted from Phred+33 ASCII back to raw Phred for BAM encoding.
+pub struct BamWriter {
+    header: sam::Header,
+    inner: bam::io::Writer<bgzf::io::Writer<Box<dyn Write>>>,
+}
+
+impl BamWriter {
+    pub fn new(output: Box<dyn Write>) -> Result<Self> {
+        let header = sam::Header::default();
+
+        // bam::io::Writer::new wraps the inner writer in BGZF internally.
+        let mut inner = bam::io::Writer::new(output);
+        inner.write_header(&header)?;
+
+        Ok(Self { header, inner })
+    }
+}
+
+impl SeqWriter for BamWriter {
+    fn write_record(&mut self, record: &SeqRecord) -> Result<()> {
+        let seq = Sequence::from(record.sequence.as_slice());
+
+        // Convert Phred+33 ASCII back to raw Phred for BAM.
+        let qual = match &record.quality {
+            Some(q) => q.iter().map(|&b| b.saturating_sub(33)).collect(),
+            None => QualityScores::default(),
+        };
+
+        let mut builder = RecordBuf::builder()
+            .set_flags(Flags::UNMAPPED)
+            .set_sequence(seq)
+            .set_quality_scores(qual);
+
+        if !record.id.is_empty() {
+            builder = builder.set_name(record.id.as_str());
+        }
+
+        let rec = builder.build();
+        self.inner.write_alignment_record(&self.header, &rec)?;
+
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        AlnWrite::finish(&mut self.inner, &self.header)?;
+        Ok(())
     }
 }
 
