@@ -16,6 +16,7 @@ use crate::types::{FieldType, LineCounts, Provenance, Reference};
 /// Default number of bytes to accumulate before building a Huffman codec.
 const CODEC_TRAINING_SIZE: usize = 100_000;
 
+
 /// A field value to be written.
 #[derive(Debug, Clone)]
 enum FieldSlot {
@@ -51,8 +52,9 @@ impl FieldSlot {
 /// Writer for ONEcode files.
 ///
 /// Writes ONEcode files in ASCII or binary format. The prolog (header)
-/// is written when the writer is created; data lines are written with
-/// `write_line` and its typed convenience methods.
+/// is written lazily on the first `write_line()` call (or on `close()`
+/// for empty files). This allows provenance and references to be added
+/// after construction but before any data is written.
 pub struct OneWriter<W: Write + Seek> {
     inner: W,
     schema_entry: SchemaEntry,
@@ -82,10 +84,16 @@ pub struct OneWriter<W: Write + Seek> {
     codecs: HashMap<u8, HuffmanCodec>,
     codec_built: HashSet<u8>,
     codec_tack: HashMap<u8, usize>,
+
 }
 
 impl<W: Write + Seek> OneWriter<W> {
     /// Create a new writer for the given primary file type.
+    ///
+    /// The prolog is not written immediately — it is deferred until the
+    /// first `write_line()` call (or `close()` for empty files). This
+    /// allows calling `add_provenance()` and `add_reference()` after
+    /// construction.
     pub fn new(
         writer: W,
         schema: &SchemaEntry,
@@ -111,7 +119,7 @@ impl<W: Write + Seek> OneWriter<W> {
             }
         }
 
-        let mut w = Self {
+        Ok(Self {
             inner: writer,
             schema_entry: schema.clone(),
             fields: vec![FieldSlot::Empty; n_field_max],
@@ -130,10 +138,7 @@ impl<W: Write + Seek> OneWriter<W> {
             codecs,
             codec_built: HashSet::new(),
             codec_tack: HashMap::new(),
-        };
-
-        w.write_prolog()?;
-        Ok(w)
+        })
     }
 
     /// Create a writer inheriting schema and metadata from a reader.
@@ -148,18 +153,8 @@ impl<W: Write + Seek> OneWriter<W> {
     /// Create a writer from an existing reader, adding extra provenance.
     ///
     /// Like `from_reader`, but appends `extra_provenance` records to the
-    /// provenance copied from the reader. This is the only way to add
-    /// provenance when using `from_reader`, since the prolog is written
-    /// immediately.
-    ///
-    // TODO: Both `new()` and `from_reader()` write the prolog eagerly,
-    // which prevents adding provenance or references after construction.
-    // A better design would defer prolog writing until the first
-    // `write_line()` call, allowing the natural sequence:
-    //   let mut w = OneWriter::from_reader(output, &reader, binary)?;
-    //   w.add_provenance(prov)?;
-    //   w.write_line(...)?;  // prolog written here
-    // That would make `from_reader_with_provenance` unnecessary.
+    /// provenance copied from the reader. Since prolog writing is deferred,
+    /// you can also call `add_provenance()` after construction instead.
     pub fn from_reader_with_provenance<R: std::io::Read + Seek>(
         writer: W,
         reader: &OneReader<R>,
@@ -196,7 +191,7 @@ impl<W: Write + Seek> OneWriter<W> {
         let mut provenance = reader.provenance().to_vec();
         provenance.extend_from_slice(extra_provenance);
 
-        let mut w = Self {
+        Ok(Self {
             inner: writer,
             schema_entry: schema,
             fields: vec![FieldSlot::Empty; n_field_max],
@@ -215,10 +210,7 @@ impl<W: Write + Seek> OneWriter<W> {
             codecs,
             codec_built: HashSet::new(),
             codec_tack: HashMap::new(),
-        };
-
-        w.write_prolog()?;
-        Ok(w)
+        })
     }
 
     /// Add a provenance record. Must be called before `write_line`.
@@ -266,7 +258,11 @@ impl<W: Write + Seek> OneWriter<W> {
     /// For lines without a list field, pass `None`. For lines with a list
     /// field, pass the raw list data as bytes. Use the typed convenience
     /// methods instead for a safer interface.
+    ///
+    /// The prolog is written automatically before the first data line.
     pub fn write_line(&mut self, line_type: u8, list: Option<&[u8]>) -> Result<()> {
+        self.ensure_prolog()?;
+
         let li = self
             .schema_entry
             .info
@@ -350,8 +346,12 @@ impl<W: Write + Seek> OneWriter<W> {
     /// Finish writing, flush all data, and return the underlying writer.
     ///
     /// For binary mode, writes the footer (counts, indices, codecs,
-    /// footer offset).
+    /// footer offset). ASCII header counts reflect only what was known
+    /// at prolog-write time (correct for transcodes via `from_reader`,
+    /// zero for fresh writes); binary footer counts are always correct.
     pub fn close(mut self) -> Result<W> {
+        self.ensure_prolog()?;
+
         if self.is_binary {
             self.write_footer()?;
         }
@@ -365,6 +365,14 @@ impl<W: Write + Seek> OneWriter<W> {
     }
 
     // --- prolog writing ---
+
+    /// Write the prolog if it hasn't been written yet.
+    fn ensure_prolog(&mut self) -> Result<()> {
+        if !self.prolog_written {
+            self.write_prolog()?;
+        }
+        Ok(())
+    }
 
     fn write_prolog(&mut self) -> Result<()> {
         // 1-line: file type and version.
@@ -448,8 +456,7 @@ impl<W: Write + Seek> OneWriter<W> {
                 .map_err(write_err)?;
         }
 
-        // Count/max/total lines (from header-declared counts, e.g. via
-        // from_reader).
+        // Count/max/total lines.
         for (&lt, lc) in &self.counts {
             if lc.count > 0 {
                 writeln!(self.inner, "# {} {}", lt as char, lc.count)
@@ -465,8 +472,8 @@ impl<W: Write + Seek> OneWriter<W> {
             }
         }
 
-        // Binary marker.
         if self.is_binary {
+            // Binary marker.
             let big = if self.is_big_endian { 1 } else { 0 };
             writeln!(self.inner, "$ {big}").map_err(write_err)?;
             self.inner.flush().map_err(write_err)?;
@@ -1004,6 +1011,66 @@ mod tests {
             w.write_dna_line(b'S', "acgt")?;
             Ok(())
         });
+
+        let reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+        assert_eq!(reader.file_type, "seq");
+    }
+
+    #[test]
+    fn add_provenance_after_new() {
+        let schema = make_seq_schema();
+        let mut w =
+            OneWriter::new(Cursor::new(Vec::new()), &schema, None, false).unwrap();
+
+        // Provenance can now be added after construction.
+        w.add_provenance(Provenance {
+            program: "test".into(),
+            version: "1.0".into(),
+            command: "test cmd".into(),
+            date: "2026-01-01".into(),
+        })
+        .unwrap();
+
+        w.write_dna_line(b'S', "acgt").unwrap();
+        let buf = w.close().unwrap().into_inner();
+
+        let reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+        assert_eq!(reader.provenance().len(), 1);
+        assert_eq!(reader.provenance()[0].program, "test");
+        assert_eq!(reader.provenance()[0].version, "1.0");
+        assert_eq!(reader.provenance()[0].command, "test cmd");
+    }
+
+    #[test]
+    fn add_provenance_after_new_binary() {
+        let schema = make_seq_schema();
+        let mut w =
+            OneWriter::new(Cursor::new(Vec::new()), &schema, None, true).unwrap();
+
+        w.add_provenance(Provenance {
+            program: "tool".into(),
+            version: "2.0".into(),
+            command: "tool run".into(),
+            date: "2026-04-24".into(),
+        })
+        .unwrap();
+
+        w.write_dna_line(b'S', "acgt").unwrap();
+        let buf = w.close().unwrap().into_inner();
+
+        let reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+        assert!(reader.is_binary());
+        assert_eq!(reader.provenance().len(), 1);
+        assert_eq!(reader.provenance()[0].program, "tool");
+    }
+
+    #[test]
+    fn empty_file_close() {
+        // Closing without writing any lines should produce a valid file.
+        let schema = make_seq_schema();
+        let w =
+            OneWriter::new(Cursor::new(Vec::new()), &schema, None, false).unwrap();
+        let buf = w.close().unwrap().into_inner();
 
         let reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
         assert_eq!(reader.file_type, "seq");
