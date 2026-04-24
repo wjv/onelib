@@ -1,32 +1,26 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Seek, Write};
+use std::io::{BufReader, Cursor, Seek, Write};
 use std::path::PathBuf;
 
 use clap::Args;
 
 use onelib::reader::OneReader;
 use onelib::schema::Schema;
-use onelib::types::{FieldType, Provenance};
+use onelib::types::FieldType;
 use onelib::writer::OneWriter;
 
 use crate::provenance::make_provenance;
 
-/// Convert between ASCII and binary ONEcode formats.
+/// Display a ONEcode file as human-readable ASCII.
+///
+/// Always writes to stdout. Use `pack` to create binary ONEcode files.
 #[derive(Debug, Args)]
 pub struct ViewArgs {
     /// Input file.
     #[arg(required = true)]
     pub file: PathBuf,
 
-    /// Write binary output.
-    #[arg(short = 'b', long)]
-    pub binary: bool,
-
-    /// Output file (default: stdout for ASCII).
-    #[arg(short = 'o', long)]
-    pub output: Option<PathBuf>,
-
-    /// Write only the header (always ASCII).
+    /// Show only the header.
     #[arg(short = 'H', long = "header-only")]
     pub header_only: bool,
 
@@ -58,48 +52,37 @@ pub fn run(args: &ViewArgs, _use_colour: bool) -> Result<(), crate::error::Oneto
         let mut buf = String::new();
         schema
             .write_to(&mut buf)
-
             .map_err(|e| crate::error::OnetoolsError::Format(
                 format!("failed to write schema: {e}"),
             ))?;
-        write_bytes(&args.output, buf.as_bytes())?;
+        std::io::stdout().write_all(buf.as_bytes())?;
         return Ok(());
     }
 
-    let is_binary = if args.header_only { false } else { args.binary };
-
-    // Build provenance for our output.
+    // Build provenance.
     let prov = make_provenance(format!(
-        "onetools view{}{}{}",
-        if args.binary { " -b" } else { "" },
+        "onetools view{}",
         if args.header_only { " -H" } else { "" },
-        args.output
-            .as_ref()
-            .map(|p| format!(" -o {}", p.display()))
-            .unwrap_or_default(),
     ));
 
-    // Dispatch based on output target.
-    if let Some(path) = &args.output {
-        let file = File::create(path)?;
-        let output = BufWriter::new(file);
-        convert(&mut one, output, is_binary, args.header_only, prov)?;
-    } else {
-        // Stdout isn't seekable; buffer in memory, then flush.
-        let cursor = Cursor::new(Vec::new());
-        let cursor = convert(&mut one, cursor, is_binary, args.header_only, prov)?;
-        std::io::stdout().write_all(cursor.get_ref())?;
-    }
+    // Buffer in a Cursor (stdout isn't seekable), then flush.
+    let cursor = Cursor::new(Vec::new());
+    let cursor = transcode(&mut one, cursor, false, args.header_only, prov)?;
+    std::io::stdout().write_all(cursor.get_ref())?;
 
     Ok(())
 }
 
-fn convert<R, W>(
+/// Copy all lines from a reader to a writer, preserving all fields.
+///
+/// Shared between `view` and `pack` — works at the ONEcode level,
+/// schema-agnostic.
+pub(crate) fn transcode<R, W>(
     reader: &mut OneReader<R>,
     output: W,
     is_binary: bool,
     header_only: bool,
-    prov: Provenance,
+    prov: onelib::types::Provenance,
 ) -> Result<W, crate::error::OnetoolsError>
 where
     R: std::io::Read + Seek,
@@ -133,17 +116,5 @@ where
     }
 
     Ok(writer.close()?)
-}
-
-fn write_bytes(
-    output: &Option<PathBuf>,
-    data: &[u8],
-) -> Result<(), crate::error::OnetoolsError> {
-    if let Some(path) = output {
-        std::fs::write(path, data)?;
-    } else {
-        std::io::stdout().write_all(data)?;
-    }
-    Ok(())
 }
 

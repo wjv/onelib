@@ -26,6 +26,7 @@ fn main() {
         Command::Check(args) => cmd::check::run(args, use_colour),
         Command::Convert(args) => cmd::convert::run(args, use_colour),
         Command::Extract(args) => cmd::extract::run(args, use_colour),
+        Command::Pack(args) => cmd::pack::run(args, use_colour),
         Command::Stat(args) => cmd::stat::run(args, use_colour),
         Command::View(args) => cmd::view::run(args, use_colour),
     };

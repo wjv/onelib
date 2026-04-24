@@ -11,9 +11,23 @@ const STYLES: styling::Styles = styling::Styles::styled()
     .placeholder(styling::AnsiColor::Green.on_default())
     .error(styling::AnsiColor::Red.on_default().bold());
 
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (onelib ",
+    env!("ONELIB_VERSION"),
+    ")",
+);
+
 /// CLI tools for the ONEcode file format.
 #[derive(Debug, Parser)]
-#[command(name = "onetools", version, styles = STYLES)]
+#[command(
+    name = "onetools",
+    version = VERSION,
+    help_template = "{name} {version}\n{author-with-newline}\
+                     {about-section}\n{usage-heading}\n{tab}\
+                     {usage}\n\n{all-args}{after-help}",
+    styles = STYLES,
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -53,8 +67,10 @@ pub enum Command {
     Convert(cmd::convert::ConvertArgs),
     /// Extract sequences by ID or position.
     Extract(cmd::extract::ExtractArgs),
+    /// Write a binary ONEcode file from ASCII or binary input.
+    Pack(cmd::pack::PackArgs),
     /// Compute sequence statistics.
     Stat(cmd::stat::StatArgs),
-    /// Convert between ASCII and binary ONEcode formats.
+    /// Display a ONEcode file as human-readable ASCII.
     View(cmd::view::ViewArgs),
 }
