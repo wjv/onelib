@@ -1,267 +1,251 @@
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::Args;
-use tracing::info;
 
-use onelib::reader::OneReader;
-use onelib::schema::Schema;
-use onelib::types::LineCounts;
+use crate::colour::ColourHelper;
+use crate::error::Result;
+use crate::seqio;
 
-/// Validate a ONEcode file and print summary statistics.
+/// Compute sequence statistics.
 #[derive(Debug, Args)]
 pub struct StatArgs {
-    /// Input file(s) to validate.
+    /// Input file(s).
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
 
-    /// External schema file.
-    #[arg(short = 'S', long = "schema")]
-    pub schema: Option<PathBuf>,
+    /// Show per-base counts (A/C/G/T/N/other).
+    #[arg(short = 'b', long = "bases")]
+    pub bases: bool,
 
-    /// Print byte usage per line type instead of statistics.
-    #[arg(short = 'u', long = "usage")]
-    pub usage: bool,
+    /// Show quality score histogram.
+    #[arg(short = 'Q', long = "quality")]
+    pub quality: bool,
+
+    /// Show length distribution (quadratic bins).
+    #[arg(short = 'l', long = "lengths")]
+    pub lengths: bool,
+
+    /// Show per-entry listing (ID, length).
+    #[arg(short = 'e', long = "entries")]
+    pub entries: bool,
 }
 
-pub fn run(args: &StatArgs, use_colour: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let schema = match &args.schema {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)?;
-            Some(Schema::from_text(&text).map_err(|e| format!("{path:?}: {e}"))?)
-        }
-        None => None,
-    };
-
-    let mut ok = true;
+pub fn run(args: &StatArgs, use_colour: bool) -> Result<()> {
     for path in &args.files {
-        if let Err(e) = stat_file(path, schema.as_ref(), args.usage, use_colour) {
-            eprintln!("{}: {e}", path.display());
-            ok = false;
-        }
-    }
-
-    if !ok {
-        std::process::exit(1);
+        stat_file(path, args, use_colour)?;
     }
     Ok(())
 }
 
 fn stat_file(
-    path: &Path,
-    schema: Option<&Schema>,
-    usage_mode: bool,
+    path: &std::path::Path,
+    args: &StatArgs,
     use_colour: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut one = OneReader::open(reader, schema, None)?;
-
-    let file_type = one.file_type.clone();
-    let is_binary = one.is_binary();
-
-    if usage_mode {
-        return print_usage(&mut one, path);
-    }
-
-    // Accumulate counts while reading all lines.
-    let mut accum: HashMap<u8, LineCounts> = HashMap::new();
-    let mut total_lines: i64 = 0;
-
-    while let Some(t) = one.read_line()? {
-        total_lines += 1;
-        let entry = accum.entry(t).or_default();
-        entry.count += 1;
-
-        if let Some(li) = one.schema().info.get(&t)
-            && li.list_field.is_some()
-        {
-            let len = one.list_len();
-            if len > entry.max {
-                entry.max = len;
-            }
-            entry.total += len;
-        }
-    }
-
-    // Print summary.
-    let format_str = if is_binary { "binary" } else { "ASCII" };
+) -> Result<()> {
+    let mut reader = seqio::open_reader(path)?;
+    let format = reader.format();
     let c = ColourHelper::new(use_colour);
 
+    let mut count: u64 = 0;
+    let mut total_bases: u64 = 0;
+    let mut min_len: u64 = u64::MAX;
+    let mut max_len: u64 = 0;
+    let mut lengths: Vec<u64> = Vec::new();
+
+    // Per-base counts (indexed by ASCII byte value).
+    let mut base_counts = [0u64; 256];
+
+    // Quality score counts (indexed by raw byte value, Phred+33).
+    let mut qual_counts = [0u64; 256];
+    let mut has_quality = false;
+
+    // Length distribution bins: bin index = floor(10 * sqrt(len)).
+    let mut len_bin_counts: Vec<u64> = Vec::new();
+    let mut len_bin_sums: Vec<u64> = Vec::new();
+
+    while let Some(record) = reader.next_record()? {
+        let len = record.sequence.len() as u64;
+        count += 1;
+        total_bases += len;
+
+        if len < min_len {
+            min_len = len;
+        }
+        if len > max_len {
+            max_len = len;
+        }
+
+        if args.entries {
+            println!("{}\t{len}", record.id);
+        }
+
+        if args.bases {
+            for &b in &record.sequence {
+                base_counts[b as usize] += 1;
+            }
+        }
+
+        if args.quality {
+            if let Some(ref qual) = record.quality {
+                has_quality = true;
+                for &q in qual {
+                    qual_counts[q as usize] += 1;
+                }
+            }
+        }
+
+        if args.lengths {
+            let bin = (10.0 * (len as f64).sqrt()) as usize;
+            if bin >= len_bin_counts.len() {
+                len_bin_counts.resize(bin + 1, 0);
+                len_bin_sums.resize(bin + 1, 0);
+            }
+            len_bin_counts[bin] += 1;
+            len_bin_sums[bin] += len;
+        }
+
+        // Always collect lengths for N50 computation.
+        lengths.push(len);
+    }
+
+    // In -e mode, just print entries and exit.
+    if args.entries {
+        return Ok(());
+    }
+
+    if count == 0 {
+        eprintln!("{}: no sequences", path.display());
+        return Ok(());
+    }
+
+    if min_len == u64::MAX {
+        min_len = 0;
+    }
+
+    // Summary line.
+    let avg = total_bases as f64 / count as f64;
     eprintln!(
-        "{}  file type: {}  format: {}",
+        "{}  format: {}  sequences: {}  total: {} bases  avg: {:.1}  min: {}  max: {}  N50: {}",
         c.path(&path.display().to_string()),
-        c.value(&file_type),
-        c.value(format_str),
+        c.value(format.name()),
+        c.value(&count.to_string()),
+        c.value(&total_bases.to_string()),
+        avg,
+        min_len,
+        max_len,
+        c.value(&compute_n50(&mut lengths, total_bases).to_string()),
     );
 
-    // Provenance.
-    let provenance = one.provenance();
-    if !provenance.is_empty() {
-        eprintln!("  provenance:");
-        for prov in provenance {
-            eprintln!(
-                "    {} {} — {}",
-                c.label(&prov.program),
-                prov.version,
-                prov.command,
-            );
+    // Base composition.
+    if args.bases {
+        eprintln!("  {}", c.label("bases"));
+        for &b in b"ACGTNacgtn" {
+            let n = base_counts[b as usize];
+            if n > 0 {
+                let pct = n as f64 * 100.0 / total_bases as f64;
+                eprintln!(
+                    "    {}  {:>12}  {:5.1}%",
+                    (b as char).to_ascii_uppercase(),
+                    n,
+                    pct,
+                );
+            }
+        }
+        // Report any other bytes.
+        for i in 0..256u16 {
+            let b = i as u8;
+            if base_counts[b as usize] > 0
+                && !b"ACGTNacgtn".contains(&b)
+            {
+                let n = base_counts[b as usize];
+                let pct = n as f64 * 100.0 / total_bases as f64;
+                if b.is_ascii_graphic() {
+                    eprintln!("    {}  {:>12}  {:5.1}%", b as char, n, pct);
+                } else {
+                    eprintln!("    0x{b:02x}  {:>12}  {:5.1}%", n, pct);
+                }
+            }
         }
     }
 
-    // Schema.
-    let schema_entry = one.schema();
-    eprintln!("  schema:");
-    for &lt in &schema_entry.defn_order {
-        if let Some(li) = schema_entry.info.get(&lt) {
-            let kind = if li.is_object {
-                "O"
-            } else if li.is_group {
-                "G"
-            } else {
-                "D"
-            };
-            let fields: Vec<String> = li.field_types.iter().map(|ft| ft.name().to_string()).collect();
-            let comment = li.comment.as_deref().unwrap_or("");
-            let comment_str = if comment.is_empty() {
-                String::new()
-            } else {
-                format!("  — {comment}")
-            };
-            eprintln!(
-                "    {} {} {}{}",
-                c.label(kind),
-                c.value(&(lt as char).to_string()),
-                fields.join(" "),
-                comment_str,
-            );
+    // Quality histogram.
+    if args.quality && has_quality {
+        eprintln!("  {}", c.label("quality scores"));
+        let mut cumulative: u64 = 0;
+        for i in 0..256usize {
+            if qual_counts[i] > 0 {
+                cumulative += qual_counts[i];
+                let phred = i as i32 - 33;
+                let pct = qual_counts[i] as f64 * 100.0 / total_bases as f64;
+                let cum_pct = cumulative as f64 * 100.0 / total_bases as f64;
+                eprintln!(
+                    "    Q{phred:<3}  {:>12}  {:5.1}%  {:5.1}% cumulative",
+                    qual_counts[i], pct, cum_pct,
+                );
+            }
         }
     }
 
-    // Line counts.
-    eprintln!("  counts:");
-    let mut line_types: Vec<u8> = accum.keys().copied().collect();
-    line_types.sort();
-
-    let mut bad = 0;
-    let mut missing = 0;
-
-    for &lt in &line_types {
-        let acc = &accum[&lt];
-        let given = one.given_counts(lt);
-
-        let mut issues = Vec::new();
-        if let Some(g) = given {
-            if g.count != acc.count {
-                issues.push(format!("count: header {} != actual {}", g.count, acc.count));
-                bad += 1;
-            }
-            if g.max != acc.max {
-                issues.push(format!("max: header {} != actual {}", g.max, acc.max));
-                bad += 1;
-            }
-            if g.total != acc.total {
-                issues.push(format!("total: header {} != actual {}", g.total, acc.total));
-                bad += 1;
-            }
-        } else if acc.count > 0 {
-            // Header should have declared this line type.
-            let li = schema_entry.info.get(&lt);
-            if li.is_some() {
-                missing += 1;
-            }
-        }
-
-        let issue_str = if issues.is_empty() {
-            String::new()
-        } else {
-            format!("  {}", c.warning(&issues.join("; ")))
-        };
-
+    // Length distribution.
+    if args.lengths && min_len < max_len {
+        let n50 = compute_approx_n50_from_bins(&len_bin_sums, total_bases);
         eprintln!(
-            "    {}: count {} max {} total {}{}",
-            c.value(&(lt as char).to_string()),
-            acc.count,
-            acc.max,
-            acc.total,
-            issue_str,
+            "  {} (approximate N50 from bins: {})",
+            c.label("length distribution"),
+            n50,
         );
-    }
 
-    info!("read {total_lines} data lines from {}", path.display());
+        let max_bin = len_bin_counts.len();
+        let num_rows = 20;
+        let d = max_bin / num_rows;
+        let d = if d == 0 { 1 } else { d };
 
-    if bad > 0 || missing > 0 {
-        eprintln!(
-            "  {}",
-            c.warning(&format!("{bad} mismatched, {missing} missing header counts")),
-        );
-    } else {
-        eprintln!("  {}", c.ok("all header counts match"));
+        let mut accumulated = 0u64;
+        for (i, &cnt) in len_bin_counts.iter().enumerate() {
+            accumulated += cnt;
+            if accumulated > 0 && (max_bin - 1 - i) % d == 0 {
+                let bin_len = (i as u64 * i as u64) / 100;
+                eprintln!("    {:>10}  {:>10}", bin_len, accumulated);
+                accumulated = 0;
+            }
+        }
+        // Flush any remaining.
+        if accumulated > 0 {
+            let i = max_bin - 1;
+            let bin_len = (i as u64 * i as u64) / 100;
+            eprintln!("    {:>10}  {:>10}", bin_len, accumulated);
+        }
     }
 
     Ok(())
 }
 
-fn print_usage<R: std::io::Read + std::io::Seek>(
-    one: &mut OneReader<R>,
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // We can't easily track byte offsets from outside the reader without
-    // modifying it, so for now just count lines per type.
-    let mut counts: HashMap<u8, i64> = HashMap::new();
-    while let Some(t) = one.read_line()? {
-        *counts.entry(t).or_default() += 1;
+/// Compute N50 from a sorted list of lengths.
+fn compute_n50(lengths: &mut [u64], total: u64) -> u64 {
+    if lengths.is_empty() {
+        return 0;
     }
-
-    let mut types: Vec<u8> = counts.keys().copied().collect();
-    types.sort();
-
-    println!("{}:", path.display());
-    for &lt in &types {
-        println!("  line type {} count {}", lt as char, counts[&lt]);
-    }
-
-    Ok(())
-}
-
-// --- colour helpers ---
-
-struct ColourHelper {
-    enabled: bool,
-}
-
-impl ColourHelper {
-    fn new(enabled: bool) -> Self {
-        Self { enabled }
-    }
-
-    fn c(&self, code: &str, text: &str) -> String {
-        if self.enabled {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_string()
+    lengths.sort_unstable_by(|a, b| b.cmp(a)); // descending
+    let half = total / 2;
+    let mut cumulative: u64 = 0;
+    for &len in lengths.iter() {
+        cumulative += len;
+        if cumulative >= half {
+            return len;
         }
     }
+    *lengths.last().unwrap()
+}
 
-    fn path(&self, text: &str) -> String {
-        self.c("1", text) // bold
+/// Approximate N50 from quadratic length-distribution bins.
+fn compute_approx_n50_from_bins(bin_sums: &[u64], total: u64) -> u64 {
+    let half = total / 2;
+    let mut cumulative: u64 = 0;
+    for (i, &sum) in bin_sums.iter().enumerate() {
+        cumulative += sum;
+        if cumulative >= half {
+            return (i as u64 * (i as u64 + 1)) / 100;
+        }
     }
-
-    fn label(&self, text: &str) -> String {
-        self.c("36", text) // cyan
-    }
-
-    fn value(&self, text: &str) -> String {
-        self.c("1;37", text) // bold white
-    }
-
-    fn warning(&self, text: &str) -> String {
-        self.c("33", text) // yellow
-    }
-
-    fn ok(&self, text: &str) -> String {
-        self.c("32", text) // green
-    }
+    0
 }

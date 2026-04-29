@@ -1,6 +1,10 @@
 mod cli;
+mod colour;
 mod cmd;
+mod error;
 mod logging;
+mod provenance;
+mod seqio;
 
 use clap::Parser;
 use tracing::error;
@@ -19,6 +23,10 @@ fn main() {
     }
 
     let result = match &cli.command {
+        Command::Check(args) => cmd::check::run(args, use_colour),
+        Command::Convert(args) => cmd::convert::run(args, use_colour),
+        Command::Extract(args) => cmd::extract::run(args, use_colour),
+        Command::Pack(args) => cmd::pack::run(args, use_colour),
         Command::Stat(args) => cmd::stat::run(args, use_colour),
         Command::View(args) => cmd::view::run(args, use_colour),
     };
