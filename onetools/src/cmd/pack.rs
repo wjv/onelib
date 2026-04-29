@@ -23,6 +23,10 @@ pub struct PackArgs {
     pub file: PathBuf,
 
     /// Output file (required).
+    ///
+    /// Always written as binary ONEcode. Packing an already-binary file
+    /// produces an equivalent file (idempotent) — useful for
+    /// re-packing after a schema change.
     #[arg(short = 'o', long, required = true)]
     pub output: PathBuf,
 

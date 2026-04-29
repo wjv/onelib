@@ -21,6 +21,9 @@ pub struct ViewArgs {
     pub file: PathBuf,
 
     /// Show only the header.
+    ///
+    /// Emits the prolog and schema, then exits without decoding any
+    /// data lines.
     #[arg(short = 'H', long = "header-only")]
     pub header_only: bool,
 

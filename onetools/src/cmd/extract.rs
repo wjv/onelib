@@ -11,6 +11,15 @@ use crate::seqio::{self, Format, SeqRecord, SeqWriter};
 use crate::seqio::onecode::OneCodeWriter;
 
 /// Extract sequences by ID or position.
+///
+/// Selects a subset of sequences from a single input file, optionally
+/// with sub-ranges and reverse complementing. Selection by ID
+/// (`--frag` / `--frag-file`) and by position (`--count` /
+/// `--count-file`) may be combined.
+///
+/// As with `convert`, the output format is inferred from the output
+/// file's extension; explicit format flags override and are required
+/// when writing to stdout.
 #[derive(Debug, Args)]
 pub struct ExtractArgs {
     /// Input file.

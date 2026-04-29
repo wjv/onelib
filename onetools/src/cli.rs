@@ -19,6 +19,12 @@ const VERSION: &str = concat!(
 );
 
 /// CLI tools for the ONEcode file format.
+///
+/// `onetools` provides subcommands for inspecting and manipulating
+/// ONEcode files, and for converting between ONEcode and common
+/// sequence formats (FASTA, FASTQ, BAM).
+///
+/// Logs go to stderr; data goes to stdout. Pipelines are safe.
 #[derive(Debug, Parser)]
 #[command(
     name = "onetools",
@@ -27,6 +33,7 @@ const VERSION: &str = concat!(
                      {about-section}\n{usage-heading}\n{tab}\
                      {usage}\n\n{all-args}{after-help}",
     styles = STYLES,
+    max_term_width = 80,
 )]
 pub struct Cli {
     #[command(subcommand)]

@@ -10,6 +10,15 @@ use crate::seqio::{self, Format, SeqWriter};
 use crate::seqio::onecode::OneCodeWriter;
 
 /// Convert between sequence file formats.
+///
+/// Reads one or more sequence files (FASTA, FASTQ, BAM, or ONEcode) and
+/// writes a single output stream in the chosen format. Always writes
+/// binary when the output format is ONEcode — use `view` to inspect a
+/// file as ASCII.
+///
+/// The output format is inferred from the output file's extension. An
+/// explicit `--fa` / `--fq` / `--bam` / `--one` flag overrides
+/// inference, and is required when output is stdout.
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
     /// Input file(s).
@@ -33,6 +42,9 @@ pub struct ConvertArgs {
     pub bam: bool,
 
     /// Output as ONEcode.
+    ///
+    /// Always writes binary ONEcode. To inspect a file as ASCII, use
+    /// the `view` subcommand instead.
     #[arg(long = "one", group = "out_format")]
     pub onecode: bool,
 
