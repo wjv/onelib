@@ -406,36 +406,19 @@ impl<W: Write + Seek> OneWriter<W> {
             .map_err(write_err)?;
         }
 
-        // Schema lines.
-        for &lt in &self.schema_entry.defn_order {
-            if let Some(li) = self.schema_entry.info.get(&lt) {
-                let kind = if li.is_object {
-                    'O'
-                } else if li.is_group && li.field_types.is_empty() {
-                    'G'
-                } else {
-                    'D'
-                };
-
-                write!(
-                    self.inner,
-                    "~ {kind} {} {}",
-                    lt as char,
-                    li.field_types.len()
-                )
-                .map_err(write_err)?;
-
-                for ft in &li.field_types {
-                    let name = ft.name();
-                    write!(self.inner, " {} {name}", name.len()).map_err(write_err)?;
-                }
-
-                if let Some(ref comment) = li.comment {
-                    write!(self.inner, "             {comment}").map_err(write_err)?;
-                }
-
-                writeln!(self.inner).map_err(write_err)?;
+        // Schema lines. Reuse SchemaEntry::write_to so the dedup and
+        // group-then-object emission logic lives in one place; prefix each
+        // line with `~ ` and skip the leading P/S lines (the file type is
+        // already on the 1-line above).
+        let mut schema_text = String::new();
+        self.schema_entry
+            .write_to(&mut schema_text)
+            .expect("writing to String cannot fail");
+        for line in schema_text.lines() {
+            if line.starts_with("P ") || line.starts_with("S ") {
+                continue;
             }
+            writeln!(self.inner, "~ {line}").map_err(write_err)?;
         }
 
         // Reference lines.
