@@ -103,6 +103,30 @@ pub struct CodecArgs {
     /// letter case; turning it off stores DNA raw and lossless.
     #[arg(long = "2bit", value_name = "STATE", default_value = "on", hide = true)]
     pub dna_2bit: Toggle,
+
+    /// Compress the data section with zstd seekable frames (on, off).
+    ///
+    /// The prolog and footer stay uncompressed, so `head` still shows the
+    /// schema and provenance and the index stays readable. Defaults to off
+    /// while the on-disk form is still settling.
+    #[arg(long = "zstd", value_name = "STATE", default_value = "off", hide = true)]
+    pub zstd: Toggle,
+
+    /// zstd compression level.
+    #[arg(long = "zstd-level", value_name = "N", default_value = "19", hide = true)]
+    pub zstd_level: i32,
+
+    /// Uncompressed bytes per zstd frame.
+    ///
+    /// Larger frames compress better; smaller ones make a single random
+    /// access cheaper.
+    #[arg(
+        long = "zstd-frame-size",
+        value_name = "BYTES",
+        default_value = "4194304",
+        hide = true
+    )]
+    pub zstd_frame_size: usize,
 }
 
 impl CodecArgs {
@@ -116,6 +140,12 @@ impl CodecArgs {
                 HuffmanChoice::Off => HuffmanMode::Off,
             },
             dna_2bit: matches!(self.dna_2bit, Toggle::On),
+            zstd: matches!(self.zstd, Toggle::On).then(|| {
+                onelib::writer::ZstdOptions {
+                    frame_size: self.zstd_frame_size,
+                    level: self.zstd_level,
+                }
+            }),
         }
     }
 }
