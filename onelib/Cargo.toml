@@ -1,6 +1,6 @@
 [package]
 name = "onelib"
-version = "0.3.0-pre.5"
+version = "0.3.0-pre.6"
 edition = "2024"
 description = "Rust implementation of the ONEcode file format"
 license = "BSD-3-Clause"

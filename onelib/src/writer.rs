@@ -48,6 +48,17 @@ pub struct CodecOptions {
     /// 2-bit packing discards.
     pub dna_2bit: bool,
 
+    /// Permit DNA fields to contain bases that 2-bit packing cannot encode.
+    ///
+    /// The writer refuses them by default, because packing turns `N` and
+    /// the IUPAC codes into a confident `A`. Set this when the caller
+    /// records the exceptions out of band — see
+    /// [`crate::codec::dna::non_acgt_runs`] — so that packing's loss is
+    /// repaired on read. The line type carrying those records is a schema
+    /// convention, not part of the format, which is why the library
+    /// supplies the mechanism and leaves the policy to the caller.
+    pub dna_exceptions: bool,
+
     /// Compress the data section with zstd seekable frames.
     ///
     /// The prolog and footer stay in the clear, so `head` still shows the
@@ -82,6 +93,7 @@ impl Default for CodecOptions {
         Self {
             huffman: HuffmanMode::Auto,
             dna_2bit: true,
+            dna_exceptions: false,
             #[cfg(feature = "zstd")]
             zstd: None,
         }
@@ -112,11 +124,6 @@ impl CodecOptions {
             HuffmanMode::Off => false,
         }
     }
-}
-
-/// Bases 2-bit packing can represent.
-fn is_2bit_base(b: u8) -> bool {
-    matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't')
 }
 
 /// Where the writer's bytes currently go.
@@ -781,10 +788,13 @@ impl<W: Write + Seek> OneWriter<W> {
 
         // Refuse rather than corrupt: 2-bit packing maps anything outside
         // ACGT to 'A', which turns a no-call into a confident wrong base
-        // call that nothing downstream can detect.
-        if use_codec && list_ft == Some(FieldType::Dna)
+        // call that nothing downstream can detect. A caller that records
+        // the exceptions itself opts out of the check.
+        if use_codec
+            && list_ft == Some(FieldType::Dna)
+            && !self.codec_opts.dna_exceptions
             && let Some(data) = list
-            && let Some(pos) = data.iter().position(|&b| !is_2bit_base(b))
+            && let Some(pos) = data.iter().position(|&b| !codec::dna::is_2bit_base(b))
         {
             return Err(OneError::UnrepresentableBase {
                 line_type: line_type as char,
@@ -1556,6 +1566,7 @@ mod tests {
                     huffman: HuffmanMode::Off,
                     dna_2bit: true,
                     zstd,
+                    ..Default::default()
                 });
             for i in 0..2000 {
                 w.write_dna_line(b'S', "acgtacgtacgtacgtacgtacgtacgtacgt").unwrap();
@@ -1641,6 +1652,7 @@ mod tests {
                     frame_size: 16 * 1024,
                     level: 3,
                 }),
+                ..Default::default()
             },
             |w| {
                 for i in 0..N {

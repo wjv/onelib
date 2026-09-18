@@ -28,6 +28,47 @@ const ENCODE_TABLE: [u8; 256] = {
 /// Lookup table: 2-bit value → ASCII character (always lowercase).
 const DECODE_TABLE: [u8; 4] = [b'a', b'c', b'g', b't'];
 
+/// Whether 2-bit packing can represent this base.
+pub fn is_2bit_base(b: u8) -> bool {
+    matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't')
+}
+
+/// Runs of identical non-ACGT characters, as `(start, character, length)`.
+///
+/// 2-bit packing cannot encode `N` or the IUPAC ambiguity codes — they all
+/// collapse to `A` — so ONEcode carries them out of band, one record per
+/// run. This finds the runs; emitting them is the caller's business, since
+/// the line type that carries them is a schema convention rather than part
+/// of the format.
+///
+/// ⚠️ The C implementation's equivalent loop (`seqio.c`) has an off-by-one:
+/// after consuming a run it increments again, stepping over the character
+/// that terminated the run. A non-ACGT byte immediately following a
+/// *different* non-ACGT run is therefore skipped, and silently decodes as
+/// `A`. This does not reproduce that — see the `adjacent_distinct_runs`
+/// test, and upstream issue U2.
+pub fn non_acgt_runs(dna: &[u8]) -> Vec<(usize, u8, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+
+    while i < dna.len() {
+        let c = dna[i];
+        if is_2bit_base(c) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < dna.len() && dna[i] == c {
+            i += 1;
+        }
+        // `i` now indexes the first character after the run, which may
+        // itself begin another run. Do not skip it.
+        runs.push((start, c, i - start));
+    }
+
+    runs
+}
+
 /// Compress DNA characters to 2-bit encoding.
 ///
 /// Returns the number of bytes written to `out`. The caller must ensure
@@ -104,6 +145,80 @@ pub fn byte_count(len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_simple_runs() {
+        assert_eq!(non_acgt_runs(b"ACGTACGT"), vec![]);
+        assert_eq!(non_acgt_runs(b"ACGTNNNACGT"), vec![(4, b'N', 3)]);
+        assert_eq!(non_acgt_runs(b"NACGT"), vec![(0, b'N', 1)]);
+        assert_eq!(non_acgt_runs(b"ACGTNN"), vec![(4, b'N', 2)]);
+        assert_eq!(non_acgt_runs(b""), vec![]);
+        // Lowercase is representable, so not an exception.
+        assert_eq!(non_acgt_runs(b"acgtNacgt"), vec![(4, b'N', 1)]);
+    }
+
+    /// A non-ACGT character immediately following a *different* non-ACGT
+    /// run must get its own run, not be swallowed.
+    ///
+    /// The C implementation loses these (upstream issue U2): `ACGTNRACGT`
+    /// round-trips through the C tools as `acgtNaacgt`, with the `R`
+    /// silently replaced by a base call. Porting its loop verbatim would
+    /// have inherited that.
+    #[test]
+    fn adjacent_distinct_runs() {
+        assert_eq!(
+            non_acgt_runs(b"ACGTNRACGT"),
+            vec![(4, b'N', 1), (5, b'R', 1)],
+        );
+        assert_eq!(
+            non_acgt_runs(b"ACGTNNRRACGT"),
+            vec![(4, b'N', 2), (6, b'R', 2)],
+        );
+        // Three distinct codes back to back, and at the very end.
+        assert_eq!(
+            non_acgt_runs(b"ACGTNRY"),
+            vec![(4, b'N', 1), (5, b'R', 1), (6, b'Y', 1)],
+        );
+        // Every position an exception.
+        assert_eq!(
+            non_acgt_runs(b"NRY"),
+            vec![(0, b'N', 1), (1, b'R', 1), (2, b'Y', 1)],
+        );
+    }
+
+    /// The runs must fully describe what packing loses: reapplying them to
+    /// a 2-bit round trip has to reconstruct the input exactly.
+    #[test]
+    fn runs_restore_what_packing_discards() {
+        for input in [
+            &b"ACGTNRACGT"[..],
+            b"ACGTNNRRACGT",
+            b"NRY",
+            b"NNNN",
+            b"ACGTacgt",
+            b"ACGTNacgtRACGT",
+        ] {
+            let runs = non_acgt_runs(input);
+
+            let mut packed = vec![0u8; input.len().div_ceil(4)];
+            compress(input, &mut packed);
+            let mut out = vec![0u8; input.len()];
+            decompress(&packed, input.len(), &mut out);
+
+            for (start, ch, len) in runs {
+                out[start..start + len].fill(ch);
+            }
+
+            // Case is not recoverable — it is not an exception, so no run
+            // records it. Compare case-insensitively.
+            assert_eq!(
+                out.to_ascii_uppercase(),
+                input.to_ascii_uppercase(),
+                "input {:?}",
+                std::str::from_utf8(input).unwrap(),
+            );
+        }
+    }
 
     #[test]
     fn round_trip_exact_multiple() {
