@@ -66,6 +66,60 @@ impl ColourChoice {
     }
 }
 
+/// Which first-stage codec to apply to STRING fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum HuffmanChoice {
+    /// Decide from the output format.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// A plain on/off switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum Toggle {
+    #[default]
+    On,
+    Off,
+}
+
+/// Expert controls over the first-stage codecs.
+///
+/// Hidden from `--help` on purpose: these exist for benchmarking the
+/// format, not for everyday conversion, and the defaults are the ones the
+/// measurements favour. Hidden rather than absent — they still work, and
+/// `--dna-2bit=off` is the documented escape hatch for sequence data
+/// carrying `N` or meaningful letter case.
+#[derive(Debug, Clone, Copy, clap::Args)]
+pub struct CodecArgs {
+    /// Huffman-code STRING fields (auto, on, off).
+    #[arg(long, value_name = "MODE", default_value = "auto", hide = true)]
+    pub huffman: HuffmanChoice,
+
+    /// Pack DNA two bits per base (on, off).
+    ///
+    /// 2-bit packing cannot represent `N`, IUPAC ambiguity codes or
+    /// letter case; turning it off stores DNA raw and lossless.
+    #[arg(long = "2bit", value_name = "STATE", default_value = "on", hide = true)]
+    pub dna_2bit: Toggle,
+}
+
+impl CodecArgs {
+    /// Translate to the library's codec options.
+    pub fn to_options(self) -> onelib::writer::CodecOptions {
+        use onelib::writer::{CodecOptions, HuffmanMode};
+        CodecOptions {
+            huffman: match self.huffman {
+                HuffmanChoice::Auto => HuffmanMode::Auto,
+                HuffmanChoice::On => HuffmanMode::On,
+                HuffmanChoice::Off => HuffmanMode::Off,
+            },
+            dna_2bit: matches!(self.dna_2bit, Toggle::On),
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Validate a ONEcode file and check header counts.

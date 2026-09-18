@@ -98,14 +98,20 @@ pub struct OneCodeWriter<W: Write + Seek> {
 }
 
 impl<W: Write + Seek> OneCodeWriter<W> {
-    pub fn new(writer: W, binary: bool, provenance: Option<Provenance>) -> Result<Self> {
+    pub fn new(
+        writer: W,
+        binary: bool,
+        provenance: Option<Provenance>,
+        codec: onelib::writer::CodecOptions,
+    ) -> Result<Self> {
         let schema = seq_schema();
         let entry = schema
             .entries
             .first()
             .expect("built-in seq schema must have an entry");
 
-        let mut inner = OneWriter::new(writer, entry, None, binary)?;
+        let mut inner = OneWriter::new(writer, entry, None, binary)?
+            .with_codec_options(codec);
         if let Some(prov) = provenance {
             inner.add_provenance(prov)?;
         }

@@ -25,6 +25,9 @@ pub struct ConvertArgs {
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
 
+    #[command(flatten)]
+    pub codec: crate::cli::CodecArgs,
+
     /// Output file (default: stdout).
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
@@ -118,7 +121,7 @@ fn convert_to_onecode(
                 source: e,
             })?;
         let writer = std::io::BufWriter::new(file);
-        let mut out = OneCodeWriter::new(writer, true, Some(prov))?;
+        let mut out = OneCodeWriter::new(writer, true, Some(prov), args.codec.to_options())?;
         for input in &args.files {
             stream_records(input, &mut out, count, total_bases)?;
         }
@@ -126,7 +129,7 @@ fn convert_to_onecode(
     } else {
         // Stdout — buffer in a Cursor, then flush to stdout.
         let cursor = Cursor::new(Vec::new());
-        let mut out = OneCodeWriter::new(cursor, true, Some(prov))?;
+        let mut out = OneCodeWriter::new(cursor, true, Some(prov), args.codec.to_options())?;
         for input in &args.files {
             stream_records(input, &mut out, count, total_bases)?;
         }

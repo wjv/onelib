@@ -220,12 +220,12 @@ fn extract_to_onecode(
         let file = std::fs::File::create(path)
             .map_err(|e| OnetoolsError::Io { path: path.clone(), source: e })?;
         let writer = std::io::BufWriter::new(file);
-        let mut out = OneCodeWriter::new(writer, false, None)?;
+        let mut out = OneCodeWriter::new(writer, false, None, Default::default())?;
         extract_records(reader, &mut out, id_frags, count_frags, extracted, position)?;
         out.close()?;
     } else {
         let cursor = Cursor::new(Vec::new());
-        let mut out = OneCodeWriter::new(cursor, false, None)?;
+        let mut out = OneCodeWriter::new(cursor, false, None, Default::default())?;
         extract_records(reader, &mut out, id_frags, count_frags, extracted, position)?;
         let cursor = out.close()?;
         std::io::stdout().write_all(cursor.get_ref())?;
