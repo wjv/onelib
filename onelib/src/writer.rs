@@ -16,6 +16,62 @@ use crate::types::{FieldType, LineCounts, Provenance, Reference};
 /// Default number of bytes to accumulate before building a Huffman codec.
 const CODEC_TRAINING_SIZE: usize = 100_000;
 
+/// Whether to Huffman-code STRING fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HuffmanMode {
+    /// Decide from the output: on for plain binary.
+    ///
+    /// This is a distinct variant rather than a synonym for [`Self::On`]
+    /// because it is where "off when an outer compressor is in use" will
+    /// attach. Huffman output is near-maximum-entropy, so it destroys the
+    /// cross-record redundancy a general-purpose compressor feeds on —
+    /// measured at 8% worse at `zstd -19` on real aDNA data.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// Which first-stage codecs the writer applies.
+///
+/// Defaults follow measurement rather than convention; see the codec
+/// comparison in the project's design notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodecOptions {
+    pub huffman: HuffmanMode,
+    /// Pack DNA two bits per base. Worth 7–9% even under an outer
+    /// compressor, because it is structural packing rather than entropy
+    /// coding — it hands the compressor less data of the same shape.
+    ///
+    /// Turning this off stores DNA as raw bytes, which is lossless: it
+    /// preserves `N`, IUPAC ambiguity codes and letter case, all of which
+    /// 2-bit packing discards.
+    pub dna_2bit: bool,
+}
+
+impl Default for CodecOptions {
+    fn default() -> Self {
+        Self {
+            huffman: HuffmanMode::Auto,
+            dna_2bit: true,
+        }
+    }
+}
+
+impl CodecOptions {
+    fn huffman_enabled(self) -> bool {
+        match self.huffman {
+            HuffmanMode::Auto | HuffmanMode::On => true,
+            HuffmanMode::Off => false,
+        }
+    }
+}
+
+/// Bases 2-bit packing can represent.
+fn is_2bit_base(b: u8) -> bool {
+    matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't')
+}
+
 
 /// A field value to be written.
 #[derive(Debug, Clone)]
@@ -84,7 +140,7 @@ pub struct OneWriter<W: Write + Seek> {
     codecs: HashMap<u8, HuffmanCodec>,
     codec_built: HashSet<u8>,
     codec_tack: HashMap<u8, usize>,
-
+    codec_opts: CodecOptions,
 }
 
 impl<W: Write + Seek> OneWriter<W> {
@@ -138,6 +194,7 @@ impl<W: Write + Seek> OneWriter<W> {
             codecs,
             codec_built: HashSet::new(),
             codec_tack: HashMap::new(),
+            codec_opts: CodecOptions::default(),
         })
     }
 
@@ -210,7 +267,22 @@ impl<W: Write + Seek> OneWriter<W> {
             codecs,
             codec_built: HashSet::new(),
             codec_tack: HashMap::new(),
+            codec_opts: CodecOptions::default(),
         })
+    }
+
+    /// Select which first-stage codecs to apply.
+    ///
+    /// Must be called before the first `write_line()`, since the prolog and
+    /// the codec training both depend on it.
+    pub fn with_codec_options(mut self, opts: CodecOptions) -> Self {
+        self.codec_opts = opts;
+        if !opts.huffman_enabled() {
+            // No codecs means no training, so `codec_built` stays empty and
+            // every STRING field is written raw.
+            self.codecs.clear();
+        }
+        self
     }
 
     /// Add a provenance record. Must be called before `write_line`.
@@ -556,10 +628,24 @@ impl<W: Write + Seek> OneWriter<W> {
     ) -> Result<i64> {
         let list_ft = li.list_field.map(|i| li.field_types[i]);
         let use_codec = match list_ft {
-            Some(FieldType::Dna) => true,
+            Some(FieldType::Dna) => self.codec_opts.dna_2bit,
             Some(FieldType::String) => self.codec_built.contains(&line_type),
             _ => false,
         };
+
+        // Refuse rather than corrupt: 2-bit packing maps anything outside
+        // ACGT to 'A', which turns a no-call into a confident wrong base
+        // call that nothing downstream can detect.
+        if use_codec && list_ft == Some(FieldType::Dna)
+            && let Some(data) = list
+            && let Some(pos) = data.iter().position(|&b| !is_2bit_base(b))
+        {
+            return Err(OneError::UnrepresentableBase {
+                line_type: line_type as char,
+                position: pos,
+                base: data[pos] as char,
+            });
+        }
 
         // Record index entry for objects.
         if li.is_object {
@@ -621,15 +707,25 @@ impl<W: Write + Seek> OneWriter<W> {
             if list_len > 0 {
                 match ft {
                     FieldType::Dna => {
-                        // 2-bit DNA compression.
-                        let compressed_len = data.len().div_ceil(4);
-                        let mut compressed = vec![0u8; compressed_len];
-                        codec::dna::compress(data, &mut compressed);
-                        let n_bits = (data.len() * 2) as i64;
-                        let n = codec::ltf::write(n_bits, &mut self.inner)
-                            .map_err(write_err)?;
-                        self.inner.write_all(&compressed).map_err(write_err)?;
-                        self.bytes_written += n as u64 + compressed_len as u64;
+                        if use_codec {
+                            // 2-bit DNA compression.
+                            let compressed_len = data.len().div_ceil(4);
+                            let mut compressed = vec![0u8; compressed_len];
+                            codec::dna::compress(data, &mut compressed);
+                            let n_bits = (data.len() * 2) as i64;
+                            let n = codec::ltf::write(n_bits, &mut self.inner)
+                                .map_err(write_err)?;
+                            self.inner
+                                .write_all(&compressed)
+                                .map_err(write_err)?;
+                            self.bytes_written +=
+                                n as u64 + compressed_len as u64;
+                        } else {
+                            // Raw bases: lossless, so N, IUPAC codes and
+                            // letter case all survive.
+                            self.inner.write_all(data).map_err(write_err)?;
+                            self.bytes_written += data.len() as u64;
+                        }
                     }
                     FieldType::String => {
                         if use_codec {
@@ -1257,6 +1353,93 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+
+    /// 2-bit packing maps anything outside ACGT to 'A', turning a no-call
+    /// into a confident wrong base call. The writer must refuse instead.
+    #[test]
+    fn dna_outside_2bit_alphabet_is_refused() {
+        let schema = make_seq_schema();
+        let mut writer =
+            OneWriter::new(Cursor::new(Vec::new()), &schema, None, true).unwrap();
+
+        match writer.write_dna_line(b'S', "acgtNacgt") {
+            Err(OneError::UnrepresentableBase {
+                line_type,
+                position,
+                base,
+            }) => {
+                assert_eq!(line_type, 'S');
+                assert_eq!(position, 4);
+                assert_eq!(base, 'N');
+            }
+            other => panic!("expected UnrepresentableBase, got {other:?}"),
+        }
+    }
+
+    /// With 2-bit packing off, DNA is stored raw and is therefore lossless
+    /// — `N`, IUPAC codes and letter case all survive the round trip.
+    #[test]
+    fn dna_2bit_off_preserves_n_and_case() {
+        let schema = make_seq_schema();
+        let opts = CodecOptions {
+            dna_2bit: false,
+            ..Default::default()
+        };
+        let mut writer = OneWriter::new(Cursor::new(Vec::new()), &schema, None, true)
+            .unwrap()
+            .with_codec_options(opts);
+
+        writer.write_dna_line(b'S', "ACGTNRYacgtn").unwrap();
+        writer.write_string_line(b'I', "read1").unwrap();
+        let buf = writer.close().unwrap().into_inner();
+
+        let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+        assert_eq!(reader.read_line().unwrap(), Some(b'S'));
+        assert_eq!(reader.dna_chars(), "ACGTNRYacgtn");
+    }
+
+    /// Turning Huffman off must still round-trip, and must visibly not
+    /// compress — otherwise the option is silently ignored.
+    #[test]
+    fn huffman_off_round_trips_and_skips_the_codec() {
+        let schema = make_seq_schema();
+
+        // Many lines, not one big one: the codec is built only *after* the
+        // training quota is met, so the lines that pay for training are
+        // always written raw. Only later lines can show a difference.
+        const LINE: usize = 1000;
+        let n_lines = (CODEC_TRAINING_SIZE / LINE) * 3;
+        let payload: String = std::iter::repeat_n(']', LINE).collect();
+
+        let write_with = |huffman| {
+            let mut w = OneWriter::new(Cursor::new(Vec::new()), &schema, None, true)
+                .unwrap()
+                .with_codec_options(CodecOptions {
+                    huffman,
+                    ..Default::default()
+                });
+            for _ in 0..n_lines {
+                w.write_string_line(b'I', &payload).unwrap();
+            }
+            w.close().unwrap().into_inner()
+        };
+
+        let on = write_with(HuffmanMode::On);
+        let off = write_with(HuffmanMode::Off);
+
+        assert!(
+            off.len() > on.len() * 2,
+            "Huffman=Off produced {} bytes vs On {} — option ignored?",
+            off.len(),
+            on.len(),
+        );
+
+        let mut reader = OneReader::open(Cursor::new(off), None, None).unwrap();
+        for i in 0..n_lines {
+            assert_eq!(reader.read_line().unwrap(), Some(b'I'), "line {i}");
+            assert_eq!(reader.string(), payload, "line {i}");
         }
     }
 
