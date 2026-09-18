@@ -140,6 +140,9 @@ impl CodecArgs {
                 HuffmanChoice::Off => HuffmanMode::Off,
             },
             dna_2bit: matches!(self.dna_2bit, Toggle::On),
+            // Set by the seqio layer, which is what emits the N-lines that
+            // make the exceptions recoverable. Not a user-facing choice.
+            dna_exceptions: false,
             zstd: matches!(self.zstd, Toggle::On).then(|| {
                 onelib::writer::ZstdOptions {
                     frame_size: self.zstd_frame_size,
