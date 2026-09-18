@@ -627,6 +627,65 @@ mod tests {
         assert_eq!(&decompressed[..n_bytes], &test_data[..]);
     }
 
+    /// Short strings must survive a round trip through a codec trained on a
+    /// realistic, highly skewed alphabet.
+    ///
+    /// The histogram is the real training window (the first 100 023 bytes of
+    /// quality data) from an aDNA library of 4.4 M reads, where two records
+    /// decoded to bytes that never occurred anywhere in the source.
+    #[test]
+    fn round_trip_short_strings_skewed_alphabet() {
+        const FREQS: &[(u8, usize)] = &[
+            (b']', 88214), (b'I', 7309), (b'-', 1607), (b'9', 1482),
+            (b'Y', 1040), (b'V', 176),  (b'=', 110),  (b'!', 47),
+            (b'$', 18),   (b'1', 16),   (b'#', 4),
+        ];
+
+        let mut codec = HuffmanCodec::new();
+        for &(sym, n) in FREQS {
+            codec.add_to_histogram(&vec![sym; n]);
+        }
+        codec.build(true);
+
+        // The reader never decodes with the writer's own codec object — it
+        // rebuilds one from the serialised table in the footer. Decode
+        // through that path, exactly as the reader does.
+        let mut serial_buf = vec![0u8; HuffmanCodec::max_serial_size()];
+        let n = codec.serialise(&mut serial_buf);
+        let decoder = HuffmanCodec::deserialise(&serial_buf[..n]);
+
+        let mut failures = Vec::new();
+        for len in 1..=6usize {
+            for &(sym, _) in FREQS {
+                let input = vec![sym; len];
+                // Size the buffer exactly as OneWriter::write_line_binary does.
+                let mut compressed = vec![0u8; input.len() * 2];
+                let n_bits = codec.encode(&input, &mut compressed);
+
+                let mut out = vec![0u8; len];
+                let n = decoder.decode(n_bits, &compressed, &mut out);
+
+                if n != len || out != input {
+                    failures.push(format!(
+                        "  len {len} sym {:?} (code_len {}, n_bits {n_bits}) -> {:?}",
+                        sym as char,
+                        codec.code_lens[sym as usize],
+                        String::from_utf8_lossy(&out[..n.min(out.len())]),
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "esc_code {} esc_len {}\n{} short-string round trips failed:\n{}",
+            codec.esc_code,
+            codec.esc_len,
+            failures.len(),
+            failures.join("\n"),
+        );
+    }
+
     #[test]
     fn serialise_deserialise_round_trip() {
         let data = b"The quick brown fox jumps over the lazy dog";

@@ -1260,6 +1260,60 @@ mod tests {
         }
     }
 
+    /// A Huffman-compressed string whose encoded size lands on exactly
+    /// 8 × its character count must not be mistaken for the uncompressed
+    /// fallback.
+    ///
+    /// The reader used to infer "this is raw bytes" from `nBits == len * 8`.
+    /// That never identifies a real fallback (which carries a 0xFF marker and
+    /// reports `len * 8 + 8` bits), but it does fire on genuinely compressed
+    /// strings that happen to land on a byte boundary — handing the caller the
+    /// raw bitstream instead of the decoded text, silently.
+    ///
+    /// The histogram below is the real training window from an aDNA library;
+    /// it yields a degenerate unary code (`]`=1 bit, `I`=2 … `V`=6), so a
+    /// single `V` plus the 2-bit stream prefix encodes to exactly 8 bits.
+    #[test]
+    fn binary_compressed_string_on_byte_boundary() {
+        const FREQS: &[(u8, usize)] = &[
+            (b']', 88214), (b'I', 7309), (b'-', 1607), (b'9', 1482),
+            (b'Y', 1040), (b'V', 176),  (b'=', 110),  (b'!', 47),
+            (b'$', 18),   (b'1', 16),   (b'#', 4),
+        ];
+
+        // One training line, long enough to trip CODEC_TRAINING_SIZE so the
+        // codec is built and every later line is compressed.
+        let mut training = Vec::new();
+        for &(sym, n) in FREQS {
+            training.extend(std::iter::repeat_n(sym, n));
+        }
+        assert!(training.len() > CODEC_TRAINING_SIZE);
+        let training = String::from_utf8(training).unwrap();
+
+        let schema = Schema::from_text("P 3 seq\nO Q 1 6 STRING\n")
+            .unwrap()
+            .entries[0]
+            .clone();
+
+        let buf = write_to_buf(&schema, true, |w| {
+            w.write_string_line(b'Q', &training)?;
+            w.write_string_line(b'Q', "V")?;
+            w.write_string_line(b'Q', "==")?;
+            Ok(())
+        });
+
+        let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+
+        assert_eq!(reader.read_line().unwrap(), Some(b'Q'));
+        assert_eq!(reader.string(), training);
+
+        assert_eq!(reader.read_line().unwrap(), Some(b'Q'));
+        assert_eq!(reader.string(), "V", "single-symbol string corrupted");
+
+        assert_eq!(reader.read_line().unwrap(), Some(b'Q'));
+        assert_eq!(reader.string(), "==", "two-symbol string corrupted");
+    }
+
     #[test]
     fn binary_index_and_goto() {
         let schema = make_seq_schema();

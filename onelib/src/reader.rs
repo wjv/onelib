@@ -756,11 +756,14 @@ impl<R: Read + Seek> OneReader<R> {
                                 ),
                             })?;
 
-                        if n_bits == list_len as usize * 8 {
-                            // Uncompressed fallback (nBits == len * 8).
-                            self.list_buf
-                                .extend_from_slice(&compressed_buf);
-                        } else if let Some(hc) = self.codecs.get(&t) {
+                        // Do not try to detect the uncompressed fallback from
+                        // the bit count: a genuinely compressed string can land
+                        // on any length, and mistaking one for raw bytes
+                        // silently corrupts it. The fallback carries an
+                        // explicit 0xFF marker byte, which `decode` handles —
+                        // the 2-bit endianness prefix guarantees compressed
+                        // data never starts with 0xFF.
+                        if let Some(hc) = self.codecs.get(&t) {
                             self.list_buf.resize(list_len as usize, 0);
                             hc.decode(
                                 n_bits,
