@@ -28,8 +28,62 @@ pub enum FieldValue {
 ///
 /// Reads ONEcode files in both ASCII and binary formats, parsing the prolog
 /// and providing line-by-line access to data records.
+/// Where the reader's bytes come from.
+///
+/// The prolog and footer are read in the clear; only the data section
+/// between them is framed. Mirrors `Sink` on the writer side.
+enum Source<R: Read + Seek> {
+    Plain(BufReader<R>),
+    /// Presents the data section's *uncompressed* bytes, so every offset
+    /// the reader works in means the same thing either way.
+    #[cfg(feature = "zstd")]
+    Framed(Box<codec::zstd_frames::SeekableReader<BufReader<R>>>),
+}
+
+impl<R: Read + Seek> Read for Source<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Source::Plain(r) => r.read(out),
+            #[cfg(feature = "zstd")]
+            Source::Framed(r) => r.read(out),
+        }
+    }
+}
+
+impl<R: Read + Seek> Seek for Source<R> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Source::Plain(r) => r.seek(from),
+            #[cfg(feature = "zstd")]
+            Source::Framed(r) => r.seek(from),
+        }
+    }
+}
+
+impl<R: Read + Seek> std::io::BufRead for Source<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            Source::Plain(r) => r.fill_buf(),
+            // Unreachable in practice: only a binary data section is ever
+            // framed, and binary lines are read through `Read`.
+            #[cfg(feature = "zstd")]
+            Source::Framed(_) => Err(std::io::Error::other(
+                "line-oriented reads are not available on a framed data section",
+            )),
+        }
+    }
+
+    fn consume(&mut self, n: usize) {
+        match self {
+            Source::Plain(r) => r.consume(n),
+            #[cfg(feature = "zstd")]
+            Source::Framed(_) => {}
+        }
+    }
+}
+
 pub struct OneReader<R: Read + Seek> {
-    inner: BufReader<R>,
+    inner: Source<R>,
 
     // File metadata from the prolog.
     /// Primary file type (e.g. "seq").
@@ -130,6 +184,9 @@ impl<R: Read + Seek> OneReader<R> {
         let mut indices: HashMap<u8, Vec<i64>> = HashMap::new();
         let mut codecs: HashMap<u8, HuffmanCodec> = HashMap::new();
         let mut data_start: u64 = 0;
+        let mut footer_offset: u64 = 0;
+        // Frame size from a `Z`-line, present only on a framed file.
+        let mut zstd_frame_size: Option<usize> = None;
 
         // Parse the remaining header lines.
         loop {
@@ -221,6 +278,23 @@ impl<R: Read + Seek> OneReader<R> {
                         count: 0,
                     });
                 }
+                b'3' => {
+                    // Compression declaration: `3 <len> <codec> <frame size>`.
+                    // Its presence is what marks the data section as framed.
+                    // Non-alphabetic by necessity — letters are data lines.
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    let codec_name = tokens.get(2).copied().unwrap_or("");
+                    if codec_name != "zstd" {
+                        return Err(OneError::Codec(format!(
+                            "unsupported data-section codec {codec_name:?} \
+                             on line {line_number}"
+                        )));
+                    }
+                    // Informational only — the seek table carries the real
+                    // per-frame sizes, so the reader never relies on this.
+                    zstd_frame_size =
+                        Some(tokens.get(3).and_then(|s| s.parse().ok()).unwrap_or(0));
+                }
                 b'$' => {
                     // Binary marker. Parse endianness and read footer.
                     is_binary = true;
@@ -257,15 +331,15 @@ impl<R: Read + Seek> OneReader<R> {
                             message: format!("failed to read footer offset: {e}"),
                         }
                     })?;
-                    let footer_offset = if is_big_endian {
+                    footer_offset = if is_big_endian {
                         i64::from_be_bytes(offset_buf)
                     } else {
                         i64::from_le_bytes(offset_buf)
-                    };
+                    } as u64;
 
                     // Seek to footer start and parse it.
                     inner
-                        .seek(SeekFrom::Start(footer_offset as u64))
+                        .seek(SeekFrom::Start(footer_offset))
                         .map_err(|e| OneError::Parse {
                             line: line_number,
                             message: format!("failed to seek to footer: {e}"),
@@ -313,6 +387,30 @@ impl<R: Read + Seek> OneReader<R> {
                 schema_entry = ext_entry.clone();
             }
         }
+
+        // Hand the data section to the frame reader, if the prolog said so.
+        // `data_start` and `footer_offset` bound it exactly, which is how we
+        // avoid the zstd convention of finding the seek table at end-of-file
+        // — here the ONEcode footer sits after it.
+        let inner = match zstd_frame_size {
+            None => Source::Plain(inner),
+            #[cfg(feature = "zstd")]
+            Some(_) => Source::Framed(Box::new(
+                codec::zstd_frames::SeekableReader::new(
+                    inner,
+                    data_start,
+                    footer_offset.saturating_sub(data_start),
+                )?,
+            )),
+            #[cfg(not(feature = "zstd"))]
+            Some(_) => {
+                return Err(OneError::Codec(
+                    "file has a zstd-compressed data section, but onelib was \
+                     built without the `zstd` feature"
+                        .to_string(),
+                ));
+            }
+        };
 
         Ok(Self {
             inner,
@@ -372,8 +470,9 @@ impl<R: Read + Seek> OneReader<R> {
         }
 
         if i == 0 {
+            let at = self.data_offset(self.data_start);
             self.inner
-                .seek(SeekFrom::Start(self.data_start))
+                .seek(SeekFrom::Start(at))
                 .map_err(|e| OneError::Parse {
                     line: 0,
                     message: format!("goto: seek failed: {e}"),
@@ -399,14 +498,30 @@ impl<R: Read + Seek> OneReader<R> {
             ),
         })?;
 
+        let at = self.data_offset(pos as u64);
         self.inner
-            .seek(SeekFrom::Start(pos as u64))
+            .seek(SeekFrom::Start(at))
             .map_err(|e| OneError::Parse {
                 line: 0,
                 message: format!("goto: seek failed: {e}"),
             })?;
 
         Ok(())
+    }
+
+    /// Translate a file offset into a position in the current source.
+    ///
+    /// Index entries are offsets into the *uncompressed* view of the file.
+    /// On a plain file that is the physical position; on a framed one the
+    /// frame reader's coordinates start at the data section, so the
+    /// prolog's length comes off. This is the whole of what framing costs
+    /// the index — no format change, one subtraction.
+    fn data_offset(&self, absolute: u64) -> u64 {
+        #[cfg(feature = "zstd")]
+        if matches!(self.inner, Source::Framed(_)) {
+            return absolute.saturating_sub(self.data_start);
+        }
+        absolute
     }
 
     // --- ASCII reading ---

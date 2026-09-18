@@ -1,6 +1,6 @@
 [package]
 name = "onelib"
-version = "0.3.0-pre.4"
+version = "0.3.0-pre.5"
 edition = "2024"
 description = "Rust implementation of the ONEcode file format"
 license = "BSD-3-Clause"
@@ -10,9 +10,22 @@ authors = ["Johann Visagie <johann@visagie.za.net>"]
 keywords = ["onecode", "bioinformatics", "genomics", "file-format"]
 categories = ["science", "parser-implementations"]
 
+[features]
+default = ["zstd"]
+# Data-section compression with zstd seekable frames. Optional so that
+# `onelib` keeps its zero-C-dependency character for anyone who only needs
+# to read and write plain ONEcode.
+zstd = ["dep:zstd"]
+
 [dependencies]
 thiserror = "2.0"
 tracing = "0.1"
+# C bindings for now. Trifecta Tech's pure-Rust `libzstd-rs-sys` is
+# decompression-only as of 2026-09 (v0.0.1-prerelease.2), so it cannot
+# write frames yet. We use only `zstd::bulk::{compress, decompress}` —
+# two calls — so switching to their `zstd` fork once compression lands
+# should be a manifest change rather than a code change.
+zstd = { version = "0.14", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

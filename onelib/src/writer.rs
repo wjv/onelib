@@ -4,7 +4,7 @@
 //! prolog, data lines, and (for binary) the footer with indices and codecs.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Seek, Write};
+use std::io::{Seek, SeekFrom, Write};
 
 use crate::codec;
 use crate::codec::huffman::HuffmanCodec;
@@ -47,6 +47,34 @@ pub struct CodecOptions {
     /// preserves `N`, IUPAC ambiguity codes and letter case, all of which
     /// 2-bit packing discards.
     pub dna_2bit: bool,
+
+    /// Compress the data section with zstd seekable frames.
+    ///
+    /// The prolog and footer stay in the clear, so `head` still shows the
+    /// schema and provenance and the index is still readable without
+    /// decompressing anything.
+    #[cfg(feature = "zstd")]
+    pub zstd: Option<ZstdOptions>,
+}
+
+/// Settings for data-section framing.
+#[cfg(feature = "zstd")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZstdOptions {
+    /// Uncompressed bytes per frame. Larger compresses better; smaller
+    /// makes a single random access cheaper.
+    pub frame_size: usize,
+    pub level: i32,
+}
+
+#[cfg(feature = "zstd")]
+impl Default for ZstdOptions {
+    fn default() -> Self {
+        Self {
+            frame_size: codec::zstd_frames::DEFAULT_FRAME_SIZE,
+            level: 19,
+        }
+    }
 }
 
 impl Default for CodecOptions {
@@ -54,14 +82,33 @@ impl Default for CodecOptions {
         Self {
             huffman: HuffmanMode::Auto,
             dna_2bit: true,
+            #[cfg(feature = "zstd")]
+            zstd: None,
         }
     }
 }
 
 impl CodecOptions {
+    /// Whether frames are in use — `Auto` consults this.
+    fn framed(self) -> bool {
+        #[cfg(feature = "zstd")]
+        {
+            self.zstd.is_some()
+        }
+        #[cfg(not(feature = "zstd"))]
+        {
+            false
+        }
+    }
+
     fn huffman_enabled(self) -> bool {
         match self.huffman {
-            HuffmanMode::Auto | HuffmanMode::On => true,
+            // Huffman output is near-maximum-entropy, which starves the
+            // outer compressor's match finder — measured 8% worse at
+            // `zstd -19` on real aDNA data. So `Auto` means "on, unless
+            // something better placed is already compressing".
+            HuffmanMode::Auto => !self.framed(),
+            HuffmanMode::On => true,
             HuffmanMode::Off => false,
         }
     }
@@ -70,6 +117,77 @@ impl CodecOptions {
 /// Bases 2-bit packing can represent.
 fn is_2bit_base(b: u8) -> bool {
     matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't')
+}
+
+/// Where the writer's bytes currently go.
+///
+/// The prolog and footer are written in the clear; only the data section
+/// between them is framed. Making the sink switchable — rather than
+/// redirecting every write site — keeps `write_line_binary` untouched and
+/// confines the compression to two transitions: on at the `$` marker, off
+/// before the footer.
+struct Sink<W: Write + Seek> {
+    out: W,
+    /// `Some` only between the `$` marker and the footer, and only when
+    /// framing is enabled.
+    #[cfg(feature = "zstd")]
+    frames: Option<codec::zstd_frames::SeekableWriter>,
+}
+
+impl<W: Write + Seek> Sink<W> {
+    fn plain(out: W) -> Self {
+        Self {
+            out,
+            #[cfg(feature = "zstd")]
+            frames: None,
+        }
+    }
+
+    fn into_inner(self) -> W {
+        self.out
+    }
+
+    /// True while writes are being framed.
+    fn framing(&self) -> bool {
+        #[cfg(feature = "zstd")]
+        {
+            self.frames.is_some()
+        }
+        #[cfg(not(feature = "zstd"))]
+        {
+            false
+        }
+    }
+}
+
+impl<W: Write + Seek> Write for Sink<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        #[cfg(feature = "zstd")]
+        if let Some(frames) = &mut self.frames {
+            return frames.write(data);
+        }
+        self.out.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Never flushes frames: they are cut at record boundaries only, so
+        // that a line can never be split across two of them.
+        self.out.flush()
+    }
+}
+
+impl<W: Write + Seek> Seek for Sink<W> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        // A position inside a framed data section is an uncompressed
+        // offset, tracked in `bytes_written`; the physical position is
+        // meaningless there and is never wanted.
+        if self.framing() {
+            return Err(std::io::Error::other(
+                "cannot seek while the data section is being compressed",
+            ));
+        }
+        self.out.seek(from)
+    }
 }
 
 
@@ -112,7 +230,7 @@ impl FieldSlot {
 /// for empty files). This allows provenance and references to be added
 /// after construction but before any data is written.
 pub struct OneWriter<W: Write + Seek> {
-    inner: W,
+    inner: Sink<W>,
     schema_entry: SchemaEntry,
     fields: Vec<FieldSlot>,
 
@@ -176,7 +294,7 @@ impl<W: Write + Seek> OneWriter<W> {
         }
 
         Ok(Self {
-            inner: writer,
+            inner: Sink::plain(writer),
             schema_entry: schema.clone(),
             fields: vec![FieldSlot::Empty; n_field_max],
             counts: HashMap::new(),
@@ -249,7 +367,7 @@ impl<W: Write + Seek> OneWriter<W> {
         provenance.extend_from_slice(extra_provenance);
 
         Ok(Self {
-            inner: writer,
+            inner: Sink::plain(writer),
             schema_entry: schema,
             fields: vec![FieldSlot::Empty; n_field_max],
             counts,
@@ -428,7 +546,7 @@ impl<W: Write + Seek> OneWriter<W> {
             self.write_footer()?;
         }
         self.inner.flush().map_err(write_err)?;
-        Ok(self.inner)
+        Ok(self.inner.into_inner())
     }
 
     /// Get the accumulated counts for a line type.
@@ -528,11 +646,39 @@ impl<W: Write + Seek> OneWriter<W> {
         }
 
         if self.is_binary {
+            // Compression declaration, before the binary marker so that it
+            // is still part of the human-readable prolog.
+            //
+            // A `3`-line, not the `Z`-line first sketched: header lines must
+            // be NON-alphabetic (the spec reserves letters for data lines),
+            // so `Z` would be read as the start of the data section. `3`
+            // continues the prolog's numeric series after `1` (primary type)
+            // and `2` (subtype).
+            #[cfg(feature = "zstd")]
+            if let Some(z) = self.codec_opts.zstd {
+                writeln!(self.inner, "3 4 zstd {}", z.frame_size)
+                    .map_err(write_err)?;
+            }
+
             // Binary marker.
             let big = if self.is_big_endian { 1 } else { 0 };
             writeln!(self.inner, "$ {big}").map_err(write_err)?;
             self.inner.flush().map_err(write_err)?;
             self.data_start = self.inner.stream_position().map_err(write_err)?;
+
+            // From here to the footer, bytes go through the frame writer.
+            //
+            // Index entries stay exactly as they were: `data_start +
+            // bytes_written` is an offset into the *uncompressed* view of
+            // the file, which is precisely what the seek table resolves.
+            // That is why framing needs no index format change.
+            #[cfg(feature = "zstd")]
+            if let Some(z) = self.codec_opts.zstd {
+                self.inner.frames = Some(codec::zstd_frames::SeekableWriter::new(
+                    z.frame_size,
+                    z.level,
+                ));
+            }
 
             // Initialise index[0] for each object type.
             for (&lt, li) in &self.schema_entry.info {
@@ -649,6 +795,16 @@ impl<W: Write + Seek> OneWriter<W> {
 
         // Record index entry for objects.
         if li.is_object {
+            // An object starts here, so this is a legal place to end a
+            // frame. Cutting only here guarantees a record never straddles
+            // two frames, so one `goto` never needs more than one frame
+            // decompressed.
+            #[cfg(feature = "zstd")]
+            if self.inner.frames.is_some() {
+                let Sink { out, frames } = &mut self.inner;
+                frames.as_mut().unwrap().boundary(out)?;
+            }
+
             let pos = self.data_start + self.bytes_written;
             self.indices
                 .entry(line_type)
@@ -817,8 +973,18 @@ impl<W: Write + Seek> OneWriter<W> {
     // --- footer writing ---
 
     fn write_footer(&mut self) -> Result<()> {
-        // Terminate binary data section.
+        // Terminate binary data section. Still framed at this point, so
+        // the terminator is compressed along with the records — it is part
+        // of the data section, not the footer.
         self.inner.write_all(b"\n").map_err(write_err)?;
+
+        // Close the frame stream and hand the file back to plain writing:
+        // the footer must stay readable without decompressing anything.
+        #[cfg(feature = "zstd")]
+        if let Some(frames) = self.inner.frames.take() {
+            frames.finish(&mut self.inner.out)?;
+        }
+
         self.inner.flush().map_err(write_err)?;
 
         let footer_offset = self.inner.stream_position().map_err(write_err)?;
@@ -995,6 +1161,20 @@ mod tests {
     ) -> Vec<u8> {
         let mut writer =
             OneWriter::new(Cursor::new(Vec::new()), schema, None, is_binary).unwrap();
+        f(&mut writer).unwrap();
+        writer.close().unwrap().into_inner()
+    }
+
+    /// As `write_to_buf`, but binary and with explicit codec options.
+    #[cfg(feature = "zstd")]
+    fn write_to_buf_with(
+        schema: &SchemaEntry,
+        opts: CodecOptions,
+        f: impl FnOnce(&mut OneWriter<Cursor<Vec<u8>>>) -> Result<()>,
+    ) -> Vec<u8> {
+        let mut writer = OneWriter::new(Cursor::new(Vec::new()), schema, None, true)
+            .unwrap()
+            .with_codec_options(opts);
         f(&mut writer).unwrap();
         writer.close().unwrap().into_inner()
     }
@@ -1353,6 +1533,148 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+
+    /// The framed data section must decompress to exactly the bytes an
+    /// unframed write would have produced, and the prolog must stay
+    /// readable in the clear.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn framed_data_section_matches_the_unframed_bytes() {
+        use crate::codec::zstd_frames::SeekableReader;
+        use std::io::Read;
+
+        let schema = make_seq_schema();
+
+        let write = |zstd: Option<ZstdOptions>| {
+            let mut w = OneWriter::new(Cursor::new(Vec::new()), &schema, None, true)
+                .unwrap()
+                .with_codec_options(CodecOptions {
+                    // Hold the first-stage codecs constant so the only
+                    // variable is the framing.
+                    huffman: HuffmanMode::Off,
+                    dna_2bit: true,
+                    zstd,
+                });
+            for i in 0..2000 {
+                w.write_dna_line(b'S', "acgtacgtacgtacgtacgtacgtacgtacgt").unwrap();
+                w.write_string_line(b'I', &format!("read{i:08}")).unwrap();
+            }
+            w.close().unwrap().into_inner()
+        };
+
+        /// Split a binary ONEcode file into (prolog, data section).
+        fn split(file: &[u8]) -> (&[u8], u64, u64) {
+            let marker = b"$ 0\n";
+            let at = file
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .expect("binary marker");
+            let data_start = (at + marker.len()) as u64;
+            let footer_offset = i64::from_le_bytes(
+                file[file.len() - 8..].try_into().unwrap(),
+            ) as u64;
+            (&file[..data_start as usize], data_start, footer_offset)
+        }
+
+        let plain = write(None);
+        let framed = write(Some(ZstdOptions {
+            frame_size: 8 * 1024,
+            level: 3,
+        }));
+
+        let (plain_prolog, p_start, p_end) = split(&plain);
+        let (framed_prolog, f_start, f_end) = split(&framed);
+
+        // The prolog is untouched apart from the added 3-line, so `head`
+        // still works on a compressed file.
+        let z = b"3 4 zstd 8192\n";
+        assert!(
+            framed_prolog.windows(z.len()).any(|w| w == z),
+            "no compression line in prolog: {}",
+            String::from_utf8_lossy(framed_prolog),
+        );
+        assert!(!plain_prolog.windows(z.len()).any(|w| w == z));
+
+        // The framed data section must decompress to the plain one.
+        let expected = &plain[p_start as usize..p_end as usize];
+        let mut r = SeekableReader::new(
+            Cursor::new(framed.clone()),
+            f_start,
+            f_end - f_start,
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+
+        assert_eq!(got.len(), expected.len(), "data section length differs");
+        assert_eq!(got, expected, "framed data section differs from unframed");
+
+        assert!(
+            framed.len() < plain.len() / 2,
+            "framing saved nothing: {} vs {}",
+            framed.len(),
+            plain.len(),
+        );
+    }
+
+    /// The whole point: a framed file must read back identically to an
+    /// unframed one, including random access through `goto`.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn framed_file_round_trips_and_supports_goto() {
+        let schema = make_seq_schema();
+        const N: usize = 3000;
+
+        let dna = |i: usize| -> String {
+            let bases = [b'a', b'c', b'g', b't'];
+            (0..40).map(|j| bases[(i + j) % 4] as char).collect()
+        };
+
+        let buf = write_to_buf_with(
+            &schema,
+            CodecOptions {
+                huffman: HuffmanMode::Auto, // resolves to Off when framed
+                dna_2bit: true,
+                zstd: Some(ZstdOptions {
+                    frame_size: 16 * 1024,
+                    level: 3,
+                }),
+            },
+            |w| {
+                for i in 0..N {
+                    w.write_dna_line(b'S', &dna(i))?;
+                    w.write_string_line(b'I', &format!("read{i:08}"))?;
+                }
+                Ok(())
+            },
+        );
+
+        // The prolog is still plain text in a compressed file.
+        let head = String::from_utf8_lossy(&buf[..120]);
+        assert!(head.starts_with("1 3 seq"), "prolog not readable: {head}");
+
+        let mut reader = OneReader::open(Cursor::new(buf), None, None).unwrap();
+        assert!(reader.is_binary());
+
+        // Sequential read of every record.
+        for i in 0..N {
+            assert_eq!(reader.read_line().unwrap(), Some(b'S'), "record {i}");
+            assert_eq!(reader.dna_chars(), dna(i), "record {i} sequence");
+            assert_eq!(reader.read_line().unwrap(), Some(b'I'), "record {i}");
+            assert_eq!(reader.string(), format!("read{i:08}"), "record {i} id");
+        }
+        assert_eq!(reader.read_line().unwrap(), None, "expected end of data");
+
+        // Random access, deliberately out of order so a stale frame cache
+        // or a mis-translated offset would show up.
+        for &i in &[N - 1, 0, N / 2, 3, N - 2, 1000, 17] {
+            reader.goto(b'S', (i + 1) as i64).unwrap();
+            assert_eq!(reader.read_line().unwrap(), Some(b'S'), "goto {i}");
+            assert_eq!(reader.dna_chars(), dna(i), "goto {i} sequence");
+            assert_eq!(reader.read_line().unwrap(), Some(b'I'), "goto {i}");
+            assert_eq!(reader.string(), format!("read{i:08}"), "goto {i} id");
         }
     }
 
