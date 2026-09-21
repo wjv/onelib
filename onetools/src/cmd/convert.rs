@@ -10,11 +10,23 @@ use crate::seqio::{self, Format, SeqWriter};
 use crate::seqio::onecode::OneCodeWriter;
 
 /// Convert between sequence file formats.
+///
+/// Reads one or more sequence files (FASTA, FASTQ, BAM, or ONEcode) and
+/// writes a single output stream in the chosen format. Always writes
+/// binary when the output format is ONEcode — use `view` to inspect a
+/// file as ASCII.
+///
+/// The output format is inferred from the output file's extension. An
+/// explicit `--fa` / `--fq` / `--bam` / `--one` flag overrides
+/// inference, and is required when output is stdout.
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
     /// Input file(s).
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub codec: crate::cli::CodecArgs,
 
     /// Output file (default: stdout).
     #[arg(short = 'o', long)]
@@ -33,6 +45,9 @@ pub struct ConvertArgs {
     pub bam: bool,
 
     /// Output as ONEcode.
+    ///
+    /// Always writes binary ONEcode. To inspect a file as ASCII, use
+    /// the `view` subcommand instead.
     #[arg(long = "one", group = "out_format")]
     pub onecode: bool,
 
@@ -106,7 +121,7 @@ fn convert_to_onecode(
                 source: e,
             })?;
         let writer = std::io::BufWriter::new(file);
-        let mut out = OneCodeWriter::new(writer, true, Some(prov))?;
+        let mut out = OneCodeWriter::new(writer, true, Some(prov), args.codec.to_options())?;
         for input in &args.files {
             stream_records(input, &mut out, count, total_bases)?;
         }
@@ -114,7 +129,7 @@ fn convert_to_onecode(
     } else {
         // Stdout — buffer in a Cursor, then flush to stdout.
         let cursor = Cursor::new(Vec::new());
-        let mut out = OneCodeWriter::new(cursor, true, Some(prov))?;
+        let mut out = OneCodeWriter::new(cursor, true, Some(prov), args.codec.to_options())?;
         for input in &args.files {
             stream_records(input, &mut out, count, total_bases)?;
         }

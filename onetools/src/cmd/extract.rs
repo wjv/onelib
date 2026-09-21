@@ -11,6 +11,15 @@ use crate::seqio::{self, Format, SeqRecord, SeqWriter};
 use crate::seqio::onecode::OneCodeWriter;
 
 /// Extract sequences by ID or position.
+///
+/// Selects a subset of sequences from a single input file, optionally
+/// with sub-ranges and reverse complementing. Selection by ID
+/// (`--frag` / `--frag-file`) and by position (`--count` /
+/// `--count-file`) may be combined.
+///
+/// As with `convert`, the output format is inferred from the output
+/// file's extension; explicit format flags override and are required
+/// when writing to stdout.
 #[derive(Debug, Args)]
 pub struct ExtractArgs {
     /// Input file.
@@ -211,12 +220,12 @@ fn extract_to_onecode(
         let file = std::fs::File::create(path)
             .map_err(|e| OnetoolsError::Io { path: path.clone(), source: e })?;
         let writer = std::io::BufWriter::new(file);
-        let mut out = OneCodeWriter::new(writer, false, None)?;
+        let mut out = OneCodeWriter::new(writer, false, None, Default::default())?;
         extract_records(reader, &mut out, id_frags, count_frags, extracted, position)?;
         out.close()?;
     } else {
         let cursor = Cursor::new(Vec::new());
-        let mut out = OneCodeWriter::new(cursor, false, None)?;
+        let mut out = OneCodeWriter::new(cursor, false, None, Default::default())?;
         extract_records(reader, &mut out, id_frags, count_frags, extracted, position)?;
         let cursor = out.close()?;
         std::io::stdout().write_all(cursor.get_ref())?;

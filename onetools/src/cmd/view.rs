@@ -21,6 +21,9 @@ pub struct ViewArgs {
     pub file: PathBuf,
 
     /// Show only the header.
+    ///
+    /// Emits the prolog and schema, then exits without decoding any
+    /// data lines.
     #[arg(short = 'H', long = "header-only")]
     pub header_only: bool,
 
@@ -67,7 +70,14 @@ pub fn run(args: &ViewArgs, _use_colour: bool) -> Result<(), crate::error::Oneto
 
     // Buffer in a Cursor (stdout isn't seekable), then flush.
     let cursor = Cursor::new(Vec::new());
-    let cursor = transcode(&mut one, cursor, false, args.header_only, prov)?;
+    let cursor = transcode(
+        &mut one,
+        cursor,
+        false,
+        args.header_only,
+        prov,
+        Default::default(),
+    )?;
     std::io::stdout().write_all(cursor.get_ref())?;
 
     Ok(())
@@ -83,13 +93,15 @@ pub(crate) fn transcode<R, W>(
     is_binary: bool,
     header_only: bool,
     prov: onelib::types::Provenance,
+    codec: onelib::writer::CodecOptions,
 ) -> Result<W, crate::error::OnetoolsError>
 where
     R: std::io::Read + Seek,
     W: Write + Seek,
 {
     let mut writer =
-        OneWriter::from_reader_with_provenance(output, reader, is_binary, &[prov])?;
+        OneWriter::from_reader_with_provenance(output, reader, is_binary, &[prov])?
+            .with_codec_options(codec);
 
     if !header_only {
         while let Some(t) = reader.read_line()? {

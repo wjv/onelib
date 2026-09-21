@@ -23,12 +23,19 @@ pub struct PackArgs {
     pub file: PathBuf,
 
     /// Output file (required).
+    ///
+    /// Always written as binary ONEcode. Packing an already-binary file
+    /// produces an equivalent file (idempotent) — useful for
+    /// re-packing after a schema change.
     #[arg(short = 'o', long, required = true)]
     pub output: PathBuf,
 
     /// External schema file.
     #[arg(short = 'S', long = "schema")]
     pub schema: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub codec: crate::cli::CodecArgs,
 }
 
 pub fn run(args: &PackArgs, _use_colour: bool) -> Result<(), OnetoolsError> {
@@ -51,7 +58,14 @@ pub fn run(args: &PackArgs, _use_colour: bool) -> Result<(), OnetoolsError> {
 
     let output = File::create(&args.output)?;
     let output = BufWriter::new(output);
-    super::view::transcode(&mut one, output, true, false, prov)?;
+    super::view::transcode(
+        &mut one,
+        output,
+        true,
+        false,
+        prov,
+        args.codec.to_options(),
+    )?;
 
     info!(
         "packed {} to {}",

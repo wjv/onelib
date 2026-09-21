@@ -13,6 +13,10 @@ use onelib::types::LineCounts;
 use crate::colour::ColourHelper;
 
 /// Validate a ONEcode file and check header counts.
+///
+/// Reads each input file, verifies it parses cleanly, and compares the
+/// counts declared in the header against the data actually encountered.
+/// Mismatches are reported and cause a non-zero exit status.
 #[derive(Debug, Args)]
 pub struct CheckArgs {
     /// Input file(s) to validate.
@@ -24,6 +28,9 @@ pub struct CheckArgs {
     pub schema: Option<PathBuf>,
 
     /// Print byte usage per line type instead of statistics.
+    ///
+    /// Reports the number of bytes consumed by each line type in the
+    /// binary file, useful for identifying compression hotspots.
     #[arg(short = 'u', long = "usage")]
     pub usage: bool,
 }

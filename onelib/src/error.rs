@@ -35,6 +35,22 @@ pub enum OneError {
     #[error("codec error: {0}")]
     Codec(String),
 
+    /// A DNA field carried a base outside the 2-bit alphabet.
+    ///
+    /// 2-bit packing represents only A, C, G and T. Writing anything else
+    /// — `N`, an IUPAC ambiguity code — would silently turn it into `A`,
+    /// so the writer refuses instead. Store the field uncompressed
+    /// (`CodecOptions::dna_2bit = false`) to carry it losslessly.
+    #[error(
+        "DNA field on line '{line_type}' contains '{base}' at position \
+         {position}; 2-bit encoding represents only A, C, G and T"
+    )]
+    UnrepresentableBase {
+        line_type: char,
+        position: usize,
+        base: char,
+    },
+
     #[error("{0}")]
     Usage(String),
 }

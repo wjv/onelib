@@ -7,6 +7,11 @@ use crate::error::Result;
 use crate::seqio;
 
 /// Compute sequence statistics.
+///
+/// Reports counts, total bases, and length statistics (min, max, mean,
+/// N50) for one or more input sequence files. Optional flags add more
+/// detailed breakdowns: per-base composition, quality histograms,
+/// length distributions, and per-entry listings.
 #[derive(Debug, Args)]
 pub struct StatArgs {
     /// Input file(s).
@@ -18,6 +23,9 @@ pub struct StatArgs {
     pub bases: bool,
 
     /// Show quality score histogram.
+    ///
+    /// Tallies Phred-quality bytes across all entries. Has no effect
+    /// for inputs without per-base quality (e.g. FASTA).
     #[arg(short = 'Q', long = "quality")]
     pub quality: bool,
 

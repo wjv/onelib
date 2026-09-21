@@ -289,3 +289,169 @@ fn c_validates_huffman_compressed_binary() {
     }
 }
 
+// --- multi-object schema cross-validation ---
+//
+// Recent C ONElib supports schemas with multiple object types and group
+// containers; the spec's running example has `O P 0` + `G S 0` + `O S 1 3 DNA`,
+// where `P`-lines delimit groups of `S`-lines. These tests guard against
+// regressions in onelib's multi-object handling and ensure the C tools accept
+// our output.
+
+fn multi_obj_schema() -> onelib::schema::SchemaEntry {
+    Schema::from_text("P 3 seq\nO P 0\nG S 0\nO S 1 3 DNA\n")
+        .unwrap()
+        .entries
+        .remove(0)
+}
+
+fn write_multi_obj_data<W: std::io::Write + Seek>(
+    w: &mut OneWriter<W>,
+) -> onelib::error::Result<()> {
+    // Two groups, each with two sequences.
+    w.write_line(b'P', None)?;
+    w.write_dna_line(b'S', "acgta")?;
+    w.write_dna_line(b'S', "gtt")?;
+    w.write_line(b'P', None)?;
+    w.write_dna_line(b'S', "gcta")?;
+    w.write_dna_line(b'S', "ggtac")?;
+    Ok(())
+}
+
+fn write_multi_obj_to_file(path: &Path, is_binary: bool) {
+    let schema = multi_obj_schema();
+    let file = std::fs::File::create(path).unwrap();
+    let mut w = OneWriter::new(file, &schema, None, is_binary).unwrap();
+    write_multi_obj_data(&mut w).unwrap();
+    w.close().unwrap();
+}
+
+/// Validate a Rust-written multi-object ASCII file with C ONEstat.
+#[test]
+fn c_validates_rust_multi_obj_ascii() {
+    let onestat = require_onestat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rust.seq");
+
+    write_multi_obj_to_file(&path, false);
+
+    let output = Command::new(&onestat)
+        .arg(&path)
+        .output()
+        .expect("failed to run ONEstat");
+    assert!(
+        output.status.success(),
+        "ONEstat rejected Rust multi-object ASCII file:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Validate a Rust-written multi-object binary file with C ONEstat.
+#[test]
+fn c_validates_rust_multi_obj_binary() {
+    let onestat = require_onestat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rust.1seq");
+
+    write_multi_obj_to_file(&path, true);
+
+    let output = Command::new(&onestat)
+        .arg(&path)
+        .output()
+        .expect("failed to run ONEstat");
+    assert!(
+        output.status.success(),
+        "ONEstat rejected Rust multi-object binary file:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Round-trip a multi-object schema: Rust ASCII → C ONEview binary → Rust read.
+#[test]
+fn rust_multi_obj_ascii_to_c_binary_round_trip() {
+    let oneview = require_oneview();
+    let dir = tempfile::tempdir().unwrap();
+    let ascii_path = dir.path().join("test.seq");
+    let binary_path = dir.path().join("test.1seq");
+
+    write_multi_obj_to_file(&ascii_path, false);
+
+    let output = Command::new(&oneview)
+        .args(["-b", "-o"])
+        .arg(&binary_path)
+        .arg(&ascii_path)
+        .output()
+        .expect("failed to run ONEview");
+    assert!(
+        output.status.success(),
+        "ONEview -b failed on multi-object file:\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let data = std::fs::read(&binary_path).unwrap();
+    let mut reader = OneReader::open(Cursor::new(data), None, None).unwrap();
+    assert!(reader.is_binary());
+    assert_eq!(reader.file_type, "seq");
+
+    // Both line types should be marked as objects in the schema.
+    assert!(
+        reader.schema().info[&b'P'].is_object,
+        "P should be is_object after parsing C-produced binary"
+    );
+    assert!(
+        reader.schema().info[&b'S'].is_object,
+        "S should be is_object after parsing C-produced binary"
+    );
+
+    let mut p_count = 0;
+    let mut s_seqs = Vec::new();
+    while let Some(t) = reader.read_line().unwrap() {
+        match t {
+            b'P' => p_count += 1,
+            b'S' => s_seqs.push(reader.dna_chars().to_string()),
+            _ => panic!("unexpected line type {}", t as char),
+        }
+    }
+    assert_eq!(p_count, 2);
+    assert_eq!(s_seqs, vec!["acgta", "gtt", "gcta", "ggtac"]);
+}
+
+/// Round-trip a multi-object schema: Rust binary → C ONEview ASCII → Rust read.
+#[test]
+fn rust_multi_obj_binary_to_c_ascii_round_trip() {
+    let oneview = require_oneview();
+    let dir = tempfile::tempdir().unwrap();
+    let binary_path = dir.path().join("test.1seq");
+    let ascii_path = dir.path().join("test.seq");
+
+    write_multi_obj_to_file(&binary_path, true);
+
+    let output = Command::new(&oneview)
+        .arg("-o")
+        .arg(&ascii_path)
+        .arg(&binary_path)
+        .output()
+        .expect("failed to run ONEview");
+    assert!(
+        output.status.success(),
+        "ONEview failed on Rust multi-object binary:\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let data = std::fs::read(&ascii_path).unwrap();
+    let mut reader = OneReader::open(Cursor::new(data), None, None).unwrap();
+    assert!(!reader.is_binary());
+
+    let mut p_count = 0;
+    let mut s_seqs = Vec::new();
+    while let Some(t) = reader.read_line().unwrap() {
+        match t {
+            b'P' => p_count += 1,
+            b'S' => s_seqs.push(reader.dna_chars().to_string()),
+            _ => panic!("unexpected line type {}", t as char),
+        }
+    }
+    assert_eq!(p_count, 2);
+    assert_eq!(s_seqs, vec!["acgta", "gtt", "gcta", "ggtac"]);
+}
